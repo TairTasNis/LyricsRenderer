@@ -1,0 +1,179 @@
+pub mod lyrics;
+pub mod renderer;
+pub mod ytmusic;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use lyrics::repository::search_all_lyrics;
+use lyrics::types::{LyricLine, SearchLyricsResponse};
+use renderer::{render_video_blocking, AnimationConfig};
+use ytmusic::{load_youtube_music_audio, AudioTrackInfo, LocalMediaServer};
+
+pub struct AppState {
+    pub media_server: LocalMediaServer,
+    pub cancel_render: Arc<AtomicBool>,
+}
+
+#[tauri::command]
+async fn search_lyrics(
+    query: String,
+    title: Option<String>,
+    artist: Option<String>,
+    duration: Option<String>,
+) -> Result<SearchLyricsResponse, String> {
+    if query.trim().is_empty()
+        && title.as_deref().unwrap_or("").trim().is_empty()
+        && artist.as_deref().unwrap_or("").trim().is_empty()
+    {
+        return Err("Введите название песни, автора или длительность".to_string());
+    }
+    Ok(search_all_lyrics(
+        &query,
+        title.as_deref(),
+        artist.as_deref(),
+        duration.as_deref(),
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn load_yt_audio(
+    state: State<'_, AppState>,
+    title: String,
+    artist: String,
+    duration_sec: Option<i64>,
+) -> Result<AudioTrackInfo, String> {
+    load_youtube_music_audio(&state.media_server, &title, &artist, duration_sec).await
+}
+
+#[tauri::command]
+async fn get_default_output_path(title: String, artist: String) -> Result<String, String> {
+    let dir = dirs::video_dir()
+        .or_else(dirs::desktop_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let safe = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let name = match (safe(&artist).is_empty(), safe(&title).is_empty()) {
+        (false, false) => format!("{} - {} (lyrics).mp4", safe(&artist), safe(&title)),
+        (true, false) => format!("{} (lyrics).mp4", safe(&title)),
+        _ => "lyrics_video.mp4".to_string(),
+    };
+    let full: PathBuf = dir.join(name);
+    Ok(full.to_string_lossy().into_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn render_lyrics_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lines: Vec<LyricLine>,
+    config: AnimationConfig,
+    audio_path: Option<String>,
+    cover_path: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
+    duration_sec: Option<i64>,
+    output_path: String,
+) -> Result<String, String> {
+    state.cancel_render.store(false, Ordering::Relaxed);
+
+    let t_str = title.unwrap_or_default();
+    let a_str = artist.unwrap_or_default();
+
+    let mut final_audio_path =
+        audio_path.filter(|p| !p.trim().is_empty() && std::path::Path::new(p).exists());
+    let mut final_cover_path =
+        cover_path.filter(|p| !p.trim().is_empty() && std::path::Path::new(p).exists());
+
+    if (config.include_audio && final_audio_path.is_none())
+        || (config.show_cover && final_cover_path.is_none())
+    {
+        if !t_str.trim().is_empty() || !a_str.trim().is_empty() {
+            let _ = app.emit(
+                "render-progress",
+                renderer::RenderProgressEvent {
+                    frame: 0,
+                    total_frames: 1,
+                    percent: 0.0,
+                    fps: 0.0,
+                    status: "rendering".to_string(),
+                    output_path: output_path.clone(),
+                    message: Some("Загрузка аудио и обложки из YouTube Music...".to_string()),
+                },
+            );
+            let track =
+                load_youtube_music_audio(&state.media_server, &t_str, &a_str, duration_sec).await?;
+            if final_audio_path.is_none() {
+                final_audio_path = Some(track.file_path);
+            }
+            if final_cover_path.is_none() {
+                final_cover_path = track.cover_path;
+            }
+        }
+    }
+
+    let cancel_flag = state.cancel_render.clone();
+    tokio::task::spawn_blocking(move || {
+        render_video_blocking(
+            |ev| {
+                let _ = app.emit("render-progress", ev);
+            },
+            &lines,
+            &config,
+            final_audio_path.as_deref(),
+            final_cover_path.as_deref(),
+            &t_str,
+            &a_str,
+            &output_path,
+            cancel_flag,
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока рендера: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_render(state: State<'_, AppState>) {
+    state.cancel_render.store(true, Ordering::Relaxed);
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let media_server = tauri::async_runtime::block_on(LocalMediaServer::start())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            app.manage(AppState {
+                media_server,
+                cancel_render: Arc::new(AtomicBool::new(false)),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            search_lyrics,
+            load_yt_audio,
+            get_default_output_path,
+            render_lyrics_video,
+            cancel_render,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

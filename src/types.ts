@@ -1,0 +1,132 @@
+export type SyncType = 'word' | 'line' | 'plain' | 'none';
+
+export interface LyricSyllable {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface LyricWord {
+  startMs: number;
+  endMs: number;
+  text: string;
+  syllables?: LyricSyllable[];
+}
+
+export interface LyricLine {
+  timeMs: number;
+  endMs?: number;
+  text: string;
+  words: LyricWord[];
+  background?: LyricLine;
+  alignment?: 'start' | 'end';
+}
+
+export interface ProviderResult {
+  id: string;
+  name: string;
+  origin: 'BitChord' | 'EchoMusic' | 'Both' | string;
+  supportsWordSync: boolean;
+  status: 'found' | 'not_found' | 'error' | string;
+  syncType: SyncType;
+  latencyMs: number;
+  lineCount: number;
+  wordCount: number;
+  matchedTitle?: string;
+  matchedArtist?: string;
+  matchedDurationSec?: number;
+  format?: string;
+  raw?: string;
+  lines: LyricLine[];
+  error?: string;
+}
+
+export interface SearchLyricsResponse {
+  query: {
+    raw: string;
+    title: string;
+    artist: string;
+    durationSec: number | null;
+  };
+  resolved: {
+    title: string;
+    artist: string;
+    durationSec: number | null;
+    isrc?: string;
+  };
+  bestSourceId: string | null;
+  foundCount: number;
+  wordSyncedCount: number;
+  lineSyncedCount: number;
+  totalLatencyMs: number;
+  sources: ProviderResult[];
+}
+
+export interface AudioTrackInfo {
+  videoId: string;
+  title: string;
+  artist: string;
+  durationSec: number;
+  filePath: string;
+  streamUrl: string;
+  coverPath?: string | null;
+  coverUrl?: string | null;
+  sourceKind: string;
+}
+
+export type LyricsAnimationMode = 'letter' | 'word' | 'line';
+export type LyricsAlign = 'auto' | 'left' | 'center' | 'right';
+
+export interface AnimationConfig {
+  width: number;
+  height: number;
+  fps: number;
+  animationMode: LyricsAnimationMode;
+  fontFamily: string;
+  textScale: number;
+  coverScale: number;
+  textAlign: LyricsAlign;
+  showCover: boolean;
+  animatedBackground: boolean;
+  rowTransitionMs: number;
+  rowStaggerMs: number;
+  maxLineBlurPx: number;
+  pastMinOpacity: number;
+  upcomingBaseOpacity: number;
+  offsetMs: number;
+  startSec: number | null;
+  endSec: number | null;
+  includeAudio: boolean;
+}
+
+export interface RenderProgressEvent {
+  frame: number;
+  totalFrames: number;
+  percent: number;
+  fps: number;
+  status: 'rendering' | 'encoding' | 'done' | 'cancelled' | 'error';
+  outputPath: string;
+  message?: string | null;
+}
+
+export const DEFAULT_ANIMATION_CONFIG: AnimationConfig = {
+  width: 1920,
+  height: 1080,
+  fps: 60,
+  animationMode: 'letter',
+  fontFamily: 'Manrope',
+  textScale: 100,
+  coverScale: 100,
+  textAlign: 'auto',
+  showCover: true,
+  animatedBackground: true,
+  rowTransitionMs: 640,
+  rowStaggerMs: 45,
+  maxLineBlurPx: 2.5,
+  pastMinOpacity: 0.16,
+  upcomingBaseOpacity: 0.6,
+  offsetMs: 0,
+  startSec: null,
+  endSec: null,
+  includeAudio: true,
+};

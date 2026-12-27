@@ -1,0 +1,1463 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { save } from '@tauri-apps/plugin-dialog';
+import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener';
+import {
+  ArrowLeft,
+  Film,
+  FolderOpen,
+  Loader2,
+  Music2,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Square,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  DEFAULT_ANIMATION_CONFIG,
+  type AnimationConfig,
+  type AudioTrackInfo,
+  type LyricLine,
+  type ProviderResult,
+  type RenderProgressEvent,
+} from '../types';
+
+interface LyricsStudioProps {
+  source: ProviderResult;
+  title: string;
+  artist: string;
+  durationSec: number | null;
+  onBack: () => void;
+}
+
+// ============================================================================
+// Exact CSS cubic-bezier solver (1:1 TesifyV2 global.css + Rust renderer.rs!)
+// ============================================================================
+function createBezier(x1: number, y1: number, x2: number, y2: number) {
+  const sample = (a1: number, a2: number, t: number) =>
+    (((1 - 3 * a2 + 3 * a1) * t + (3 * a2 - 6 * a1)) * t + 3 * a1) * t;
+  const deriv = (a1: number, a2: number, t: number) =>
+    (3 * (1 - 3 * a2 + 3 * a1) * t + 2 * (3 * a2 - 6 * a1)) * t + 3 * a1;
+  return (x: number): number => {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    let t = x;
+    for (let i = 0; i < 6; i++) {
+      const err = sample(x1, x2, t) - x;
+      if (Math.abs(err) < 1e-6) break;
+      const d = deriv(x1, x2, t);
+      if (Math.abs(d) < 1e-6) break;
+      t = Math.max(0, Math.min(1, t - err / d));
+    }
+    return Math.max(0, Math.min(1, sample(y1, y2, t)));
+  };
+}
+
+const EASE_DRAWER = createBezier(0.32, 0.72, 0, 1);
+const EASE_OUT = createBezier(0.23, 1, 0.32, 1);
+const EASE_IN_OUT = createBezier(0.77, 0, 0.175, 1);
+const EASE = createBezier(0.25, 0.1, 0.25, 1);
+
+function alternatePhase(tSec: number, periodSec: number, reverse: boolean): number {
+  const cyc = ((tSec / periodSec) % 2 + 2) % 2;
+  const raw = cyc <= 1 ? cyc : 2 - cyc;
+  return EASE_IN_OUT(reverse ? 1 - raw : raw);
+}
+
+function rowStaggerDelayMs(index: number, lead: number, staggerMs: number): number {
+  return Math.min(5, Math.max(0, index - lead)) * staggerMs;
+}
+
+function formatClock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+interface CueWord {
+  text: string;
+  startS: number;
+  endS: number;
+}
+
+interface Cue {
+  startS: number;
+  endS: number;
+  isCountdown: boolean;
+  text: string;
+  words: CueWord[];
+}
+
+interface LayoutLetter {
+  ch: string;
+  x: number;
+  y: number;
+  letterIdx: number;
+  wordLetterCount: number;
+  wordStartS: number;
+  wordEndS: number;
+}
+
+interface LayoutRow {
+  offsetTop: number;
+  height: number;
+  isCountdown: boolean;
+  startS: number;
+  endS: number;
+  letters: LayoutLetter[];
+}
+
+interface LayoutCache {
+  previewW: number;
+  previewH: number;
+  scaleFactor: number;
+  pxSize: number;
+  fontStr: string;
+  leftColX: number;
+  leftColW: number;
+  lyricsX: number;
+  lyricsW: number;
+  resolvedAlign: 'left' | 'center' | 'right';
+  cues: Cue[];
+  rows: LayoutRow[];
+}
+
+function buildLyricCues(lines: LyricLine[], offsetS: number): Cue[] {
+  const cues: Cue[] = [];
+  let sungUntil = -offsetS;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const startS = line.timeMs / 1000;
+    if (startS - sungUntil > 5) {
+      cues.push({ startS: sungUntil, endS: startS, isCountdown: true, text: '', words: [] });
+    }
+    const nextStartS = lines[idx + 1] ? lines[idx + 1].timeMs / 1000 : startS + 4;
+    const explicitEndS = line.endMs && line.endMs > line.timeMs ? line.endMs / 1000 : null;
+    const endS = explicitEndS ?? Math.min(nextStartS, startS + 4);
+
+    const words: CueWord[] = [];
+    if (line.words.length > 0) {
+      for (let wi = 0; wi < line.words.length; wi++) {
+        const w = line.words[wi];
+        const ws = w.startMs / 1000;
+        const wExpEnd = w.endMs / 1000;
+        const nextWs = line.words[wi + 1] ? line.words[wi + 1].startMs / 1000 : null;
+        let we: number;
+        if (nextWs !== null) {
+          const delta = Math.max(0.05, nextWs - ws);
+          if (delta <= 3.2) we = ws + delta;
+          else if (wExpEnd > ws + 0.05) we = wExpEnd;
+          else we = ws + 1.5;
+        } else if (wExpEnd > ws + 0.06) {
+          we = wExpEnd;
+        } else {
+          we = ws + Math.max(0.18, Math.min(2.6, nextStartS - ws));
+        }
+        words.push({ text: w.text, startS: ws, endS: Math.max(we, ws + 0.04) });
+      }
+    } else {
+      const span = Math.max(0.3, nextStartS - startS) * 0.92;
+      const rawWords = line.text.trim().split(/\s+/).filter(Boolean);
+      const totalChars = Math.max(1, rawWords.reduce((s, w) => s + [...w].length, 0));
+      let cursor = 0;
+      for (const rw of rawWords) {
+        const len = Math.max(1, [...rw].length);
+        const ws = startS + (span * cursor) / totalChars;
+        const we = startS + (span * (cursor + len)) / totalChars;
+        words.push({ text: rw, startS: ws, endS: Math.max(we, ws + 0.04) });
+        cursor += len;
+      }
+    }
+
+    const lastWordEnd = words.length ? words[words.length - 1].endS : endS;
+    sungUntil = Math.max(sungUntil, lastWordEnd);
+    cues.push({ startS, endS, isCountdown: false, text: line.text, words });
+  }
+
+  return cues;
+}
+
+function activeCueAt(cues: Cue[], timeS: number): number {
+  let low = 0;
+  let high = cues.length - 1;
+  let active = -1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (cues[mid].startS <= timeS) {
+      active = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return active;
+}
+
+function targetOpacity(i: number, active: number, isCountdown: boolean, cfg: AnimationConfig): number {
+  if (isCountdown) return i === active ? 1 : 0;
+  if (active < 0) return Math.max(0.25, cfg.upcomingBaseOpacity - i * 0.065);
+  const dist = Math.abs(i - active);
+  if (i === active) return 1;
+  if (i < active) return Math.max(cfg.pastMinOpacity, 0.38 - dist * 0.045);
+  return Math.max(0.25, cfg.upcomingBaseOpacity - dist * 0.065);
+}
+
+function targetBlur(i: number, active: number, isCountdown: boolean, cfg: AnimationConfig, scaleFactor: number): number {
+  if (isCountdown) return 0;
+  const dist = active < 0 ? i : Math.abs(i - active);
+  const step = 0.65 * Math.max(0, cfg.maxLineBlurPx / 2.5);
+  return Math.min(cfg.maxLineBlurPx, Math.max(0, dist - 1) * step) * scaleFactor;
+}
+
+function targetScale(i: number, active: number): number {
+  return i === active ? 1 : 0.965;
+}
+
+function drawRoundedRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawWrappedStaticText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxW: number,
+  lineHeight: number,
+): number {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    const test = cur ? `${cur} ${w}` : w;
+    if (cur && ctx.measureText(test).width > maxW) {
+      lines.push(cur);
+      cur = w;
+    } else {
+      cur = test;
+    }
+  }
+  if (cur) lines.push(cur);
+  let cy = y;
+  for (const l of lines.slice(0, 3)) {
+    ctx.fillText(l, x, cy);
+    cy += lineHeight;
+  }
+  return cy;
+}
+
+const RESOLUTIONS = [
+  { label: '1080p 16:9', w: 1920, h: 1080 },
+  { label: '1080p 9:16', w: 1080, h: 1920 },
+  { label: '720p 16:9', w: 1280, h: 720 },
+];
+
+type SettingsTab = 'motion' | 'style' | 'export';
+
+export function LyricsStudio({
+  source,
+  title,
+  artist,
+  durationSec,
+  onBack,
+}: LyricsStudioProps) {
+  const [config, setConfig] = useState<AnimationConfig>(DEFAULT_ANIMATION_CONFIG);
+  const [tab, setTab] = useState<SettingsTab>('motion');
+
+  const [audioInfo, setAudioInfo] = useState<AudioTrackInfo | null>(null);
+  const [audioLoading, setAudioLoading] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Loaded cover image + pre-blurred orbit proxy canvas for buttery 60fps preview!
+  const coverImgRef = useRef<HTMLImageElement | null>(null);
+  const orbitTexRef = useRef<HTMLCanvasElement | null>(null);
+
+  const initialSec = useMemo(() => {
+    const firstMs = source.lines[0]?.timeMs ?? 0;
+    return Math.max(0, firstMs / 1000 - 0.8);
+  }, [source.lines]);
+
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [uiSec, setUiSec] = useState(initialSec);
+  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(0.85);
+
+  const timeRef = useRef(initialSec);
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const configRef = useRef(config);
+  configRef.current = config;
+  const audioInfoRef = useRef(audioInfo);
+  audioInfoRef.current = audioInfo;
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const artistRef = useRef(artist);
+  artistRef.current = artist;
+
+  const [rendering, setRendering] = useState(false);
+  const [renderProgress, setRenderProgress] = useState<RenderProgressEvent | null>(null);
+  const [renderError, setRenderError] = useState<string | null>(null);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const layoutRef = useRef<LayoutCache | null>(null);
+
+  const totalDurationSec = useMemo(() => {
+    if (audioInfo?.durationSec && audioInfo.durationSec > 0) return audioInfo.durationSec;
+    if (durationSec && durationSec > 0) return durationSec;
+    const last = source.lines[source.lines.length - 1];
+    if (last) return Math.max(30, ((last.endMs ?? last.timeMs + 4000) + 2500) / 1000);
+    return 180;
+  }, [audioInfo, durationSec, source.lines]);
+  const totalDurRef = useRef(totalDurationSec);
+  totalDurRef.current = totalDurationSec;
+
+  const loadAudio = async (): Promise<AudioTrackInfo | null> => {
+    setAudioLoading(true);
+    setAudioError(null);
+    try {
+      const info = await invoke<AudioTrackInfo>('load_yt_audio', {
+        title,
+        artist,
+        durationSec: durationSec ?? null,
+      });
+      setAudioInfo(info);
+      return info;
+    } catch (err) {
+      setAudioError(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setAudioLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadAudio();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [title, artist, durationSec]);
+
+  // Load cover image + build pre-blurred saturated orbit texture (exact TesifyV2!)
+  useEffect(() => {
+    if (!audioInfo?.coverUrl) {
+      coverImgRef.current = null;
+      orbitTexRef.current = null;
+      return;
+    }
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      coverImgRef.current = img;
+      const off = document.createElement('canvas');
+      off.width = 256;
+      off.height = 256;
+      const octx = off.getContext('2d');
+      if (octx) {
+        const side = Math.min(img.width, img.height);
+        const sx = (img.width - side) / 2;
+        const sy = (img.height - side) / 2;
+        octx.filter = 'blur(22px) saturate(1.65)';
+        octx.drawImage(img, sx, sy, side, side, -16, -16, 288, 288);
+        orbitTexRef.current = off;
+      }
+    };
+    img.src = audioInfo.coverUrl;
+  }, [audioInfo?.coverUrl]);
+
+  // Auto-sync audio when loaded while already playing
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el || !audioInfo) return;
+    el.volume = muted ? 0 : volume;
+    if (isPlayingRef.current) {
+      el.currentTime = timeRef.current;
+      el.play().catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [audioInfo]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<RenderProgressEvent>('render-progress', (ev) => {
+      setRenderProgress(ev.payload);
+      if (ev.payload.status === 'done' || ev.payload.status === 'cancelled') {
+        setRendering(false);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.volume = muted ? 0 : volume;
+    }
+  }, [muted, volume]);
+
+  // Precompute TesifyV2 1:1 layout ONLY when typography/geometry changes
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const previewW = config.width >= config.height ? 960 : 540;
+    const previewH = Math.round((previewW * config.height) / config.width);
+    if (canvas.width !== previewW || canvas.height !== previewH) {
+      canvas.width = previewW;
+      canvas.height = previewH;
+    }
+
+    const scaleFactor = previewH / 1080;
+    let leftColX = 0;
+    let leftColW = 0;
+    let lyricsX = 0;
+    let lyricsW = previewW * 0.84;
+    let resolvedAlign: 'left' | 'center' | 'right' = 'center';
+
+    if (config.showCover && previewW >= previewH) {
+      const padX = Math.max(30 * scaleFactor, Math.min(88 * scaleFactor, previewW * 0.05));
+      const gap = Math.max(30 * scaleFactor, Math.min(100 * scaleFactor, previewW * 0.06));
+      const inner = previewW - padX * 2 - gap;
+      leftColX = padX;
+      leftColW = inner * (0.87 / 2);
+      lyricsW = inner * (1.13 / 2);
+      lyricsX = padX + leftColW + gap;
+      resolvedAlign = config.textAlign === 'auto' ? 'left' : config.textAlign;
+    } else {
+      lyricsW = Math.min(780 * scaleFactor, previewW * 0.84);
+      lyricsX = (previewW - lyricsW) * 0.5;
+      resolvedAlign = config.textAlign === 'auto' ? 'center' : config.textAlign;
+    }
+
+    const basePx = Math.max(23 * scaleFactor, Math.min(44 * scaleFactor, previewW * 0.028));
+    const pxSize = Math.max(12, basePx * (config.textScale / 100));
+    const fontStr = `800 ${pxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
+    ctx.font = fontStr;
+
+    const cues = buildLyricCues(source.lines, config.offsetMs / 1000);
+    const padV = 13 * scaleFactor;
+    const topPad = 64 * scaleFactor;
+    const lineHeight = pxSize * 1.4;
+    const letterSpacing = -0.9 * (pxSize / 42);
+    const spaceAdv = ctx.measureText(' ').width;
+
+    const rows: LayoutRow[] = [];
+    let cursorY = topPad;
+
+    for (const cue of cues) {
+      if (cue.isCountdown) {
+        const rh = lineHeight + padV * 2;
+        rows.push({
+          offsetTop: cursorY,
+          height: rh,
+          isCountdown: true,
+          startS: cue.startS,
+          endS: cue.endS,
+          letters: [],
+        });
+        cursorY += rh;
+        continue;
+      }
+
+      const wrapped: LayoutLetter[][] = [];
+      let curLine: LayoutLetter[] = [];
+      let curX = 0;
+
+      for (const w of cue.words) {
+        const chars = [...w.text];
+        const wCount = Math.max(1, chars.length);
+        let wordW = 0;
+        for (const ch of chars) wordW += Math.max(1, ctx.measureText(ch).width + letterSpacing);
+        const needed = curLine.length === 0 ? wordW : spaceAdv + wordW;
+        if (curLine.length > 0 && curX + needed > lyricsW) {
+          wrapped.push(curLine);
+          curLine = [];
+          curX = 0;
+        }
+        if (curLine.length > 0) curX += spaceAdv;
+        for (let li = 0; li < chars.length; li++) {
+          const ch = chars[li];
+          const adv = Math.max(1, ctx.measureText(ch).width + letterSpacing);
+          curLine.push({
+            ch,
+            x: curX,
+            y: 0,
+            letterIdx: li,
+            wordLetterCount: wCount,
+            wordStartS: w.startS,
+            wordEndS: w.endS,
+          });
+          curX += adv;
+        }
+      }
+      if (curLine.length > 0) wrapped.push(curLine);
+
+      const flat: LayoutLetter[] = [];
+      for (let ri = 0; ri < wrapped.length; ri++) {
+        const rline = wrapped[ri];
+        const last = rline[rline.length - 1];
+        const rw = last ? last.x + ctx.measureText(last.ch).width : 0;
+        const xOff =
+          resolvedAlign === 'center'
+            ? (lyricsW - rw) * 0.5
+            : resolvedAlign === 'right'
+              ? Math.max(0, lyricsW - rw)
+              : 0;
+        const y = padV + ri * lineHeight;
+        for (const lt of rline) flat.push({ ...lt, x: lt.x + xOff, y });
+      }
+
+      const rh = Math.max(1, wrapped.length) * lineHeight + padV * 2;
+      rows.push({
+        offsetTop: cursorY,
+        height: rh,
+        isCountdown: false,
+        startS: cue.startS,
+        endS: cue.endS,
+        letters: flat,
+      });
+      cursorY += rh;
+    }
+
+    layoutRef.current = {
+      previewW,
+      previewH,
+      scaleFactor,
+      pxSize,
+      fontStr,
+      leftColX,
+      leftColW,
+      lyricsX,
+      lyricsW,
+      resolvedAlign,
+      cues,
+      rows,
+    };
+  }, [
+    source.lines,
+    config.width,
+    config.height,
+    config.fontFamily,
+    config.textScale,
+    config.textAlign,
+    config.showCover,
+    config.offsetMs,
+  ]);
+
+  // 1:1 TesifyV2 60/120fps Canvas preview loop
+  useEffect(() => {
+    let rafId = 0;
+    let lastTs = performance.now();
+    let lastUiSync = 0;
+
+    const drawFrame = (now: number) => {
+      const dtSec = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+
+      if (isPlayingRef.current) {
+        const el = audioRef.current;
+        if (el && audioInfoRef.current && !el.paused && !Number.isNaN(el.currentTime)) {
+          timeRef.current = el.currentTime;
+        } else {
+          timeRef.current += dtSec;
+          if (timeRef.current >= totalDurRef.current) {
+            timeRef.current = totalDurRef.current;
+            setIsPlaying(false);
+          }
+        }
+        if (now - lastUiSync > 90) {
+          lastUiSync = now;
+          setUiSec(timeRef.current);
+        }
+      }
+
+      const canvas = canvasRef.current;
+      const layout = layoutRef.current;
+      const cfg = configRef.current;
+      if (canvas && layout) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const {
+            previewW: w,
+            previewH: h,
+            scaleFactor,
+            pxSize,
+            fontStr,
+            leftColX,
+            leftColW,
+            lyricsX,
+            lyricsW,
+            resolvedAlign,
+            cues,
+            rows,
+          } = layout;
+
+          const tSec = timeRef.current;
+
+          // 1. Exact TesifyV2 Background + 3 Orbiting Blurred Cover Layers + Shade
+          ctx.save();
+          ctx.filter = 'none';
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = 'source-over';
+
+          if (!cfg.animatedBackground) {
+            ctx.fillStyle = '#121212';
+            ctx.fillRect(0, 0, w, h);
+          } else {
+            ctx.fillStyle = '#26353b';
+            ctx.fillRect(0, 0, w, h);
+
+            const g1 = ctx.createRadialGradient(w * 0.2, h * 0.3, 0, w * 0.2, h * 0.3, w * 0.65);
+            g1.addColorStop(0, '#52626f');
+            g1.addColorStop(1, 'rgba(82,98,111,0)');
+            ctx.fillStyle = g1;
+            ctx.fillRect(0, 0, w, h);
+
+            const g2 = ctx.createRadialGradient(w * 0.85, h * 0.8, 0, w * 0.85, h * 0.8, w * 0.7);
+            g2.addColorStop(0, '#345f63');
+            g2.addColorStop(1, 'rgba(52,95,99,0)');
+            ctx.fillStyle = g2;
+            ctx.fillRect(0, 0, w, h);
+
+            const orbitTex = orbitTexRef.current;
+            if (orbitTex) {
+              const drawOrbit = (
+                boxL: number,
+                boxT: number,
+                boxW: number,
+                boxH: number,
+                tx: number,
+                ty: number,
+                rotDeg: number,
+                sc: number,
+                alpha: number,
+                comp: GlobalCompositeOperation,
+              ) => {
+                const bw = boxW * w;
+                const bh = boxH * h;
+                const cx = boxL * w + bw * 0.5 + tx * bw;
+                const cy = boxT * h + bh * 0.5 + ty * bh;
+                ctx.save();
+                ctx.globalCompositeOperation = comp;
+                ctx.globalAlpha = alpha;
+                ctx.translate(cx, cy);
+                ctx.rotate((rotDeg * Math.PI) / 180);
+                ctx.scale(sc * 1.15, sc * 1.15);
+                ctx.drawImage(orbitTex, -bw * 0.5, -bh * 0.5, bw, bh);
+                ctx.restore();
+              };
+
+              const p0 = alternatePhase(tSec, 24, false);
+              drawOrbit(-0.15, -0.22, 1.15, 1.45, -0.06 + 0.18 * p0, -0.05 + 0.13 * p0, -14 + 36 * p0, 1.1 + 0.15 * p0, 0.85, 'source-over');
+              const p1 = alternatePhase(tSec, 29, false);
+              drawOrbit(0.3, -0.05, 0.9, 1.3, 0.08 - 0.24 * p1, 0.08 - 0.18 * p1, 20 - 45 * p1, 1.0 + 0.2 * p1, 0.6, 'screen');
+              const p2 = alternatePhase(tSec, 33, true);
+              drawOrbit(-0.3, 0.3, 0.95, 1.2, -0.06 + 0.18 * p2, -0.05 + 0.13 * p2, -14 + 36 * p2, 1.1 + 0.15 * p2, 0.55, 'soft-light');
+            }
+
+            // Shade overlay (`.lyrics-background-shade`)
+            const sh1 = ctx.createLinearGradient(0, 0, w * 0.94, h * 0.34);
+            sh1.addColorStop(0, 'rgba(7,18,26,0.36)');
+            sh1.addColorStop(0.6, 'rgba(7,18,26,0.07)');
+            sh1.addColorStop(1, 'rgba(7,18,26,0.17)');
+            ctx.fillStyle = sh1;
+            ctx.fillRect(0, 0, w, h);
+
+            const sh2 = ctx.createLinearGradient(0, 0, 0, h);
+            sh2.addColorStop(0, 'rgba(7,18,26,0.094)');
+            sh2.addColorStop(1, 'rgba(7,18,26,0.314)');
+            ctx.fillStyle = sh2;
+            ctx.fillRect(0, 0, w, h);
+          }
+
+          // 2. Left Column: Cover Art + Title + Artist (exact TesifyV2!)
+          if (cfg.showCover && w >= h) {
+            const cardPx = Math.max(
+              80,
+              Math.min(leftColW, 390 * (cfg.coverScale / 100) * scaleFactor),
+            );
+            const titlePx = Math.max(12, 28 * scaleFactor);
+            const artistPx = Math.max(9, 17 * scaleFactor);
+            const totalLeftH = cardPx + 26 * scaleFactor + titlePx * 1.5 + 8 * scaleFactor + artistPx * 1.5;
+            const cardX = leftColX + (leftColW - cardPx) * 0.5;
+            const cardY = Math.max(24 * scaleFactor, (h - totalLeftH) * 0.5);
+
+            ctx.save();
+            ctx.shadowColor = 'rgba(0,0,0,0.22)';
+            ctx.shadowBlur = 55 * scaleFactor;
+            ctx.shadowOffsetY = 18 * scaleFactor;
+            drawRoundedRectPath(ctx, cardX, cardY, cardPx, cardPx, 12 * scaleFactor);
+            ctx.fillStyle = 'rgba(255,255,255,0.08)';
+            ctx.fill();
+            ctx.restore();
+
+            const covImg = coverImgRef.current;
+            if (covImg) {
+              ctx.save();
+              drawRoundedRectPath(ctx, cardX, cardY, cardPx, cardPx, 12 * scaleFactor);
+              ctx.clip();
+              const side = Math.min(covImg.width, covImg.height);
+              const sx = (covImg.width - side) / 2;
+              const sy = (covImg.height - side) / 2;
+              ctx.drawImage(covImg, sx, sy, side, side, cardX, cardY, cardPx, cardPx);
+              ctx.restore();
+            }
+
+            ctx.save();
+            ctx.textBaseline = 'top';
+            ctx.fillStyle = '#f8f9f7';
+            ctx.font = `800 ${titlePx}px "Manrope", "Segoe UI", sans-serif`;
+            const afterTitle = drawWrappedStaticText(
+              ctx,
+              titleRef.current || 'Track',
+              cardX,
+              cardY + cardPx + 26 * scaleFactor,
+              cardPx,
+              titlePx * 1.35,
+            );
+            ctx.fillStyle = 'rgba(255,255,255,0.63)';
+            ctx.font = `500 ${artistPx}px "Manrope", "Segoe UI", sans-serif`;
+            drawWrappedStaticText(
+              ctx,
+              artistRef.current || '',
+              cardX,
+              afterTitle + 8 * scaleFactor,
+              cardPx,
+              artistPx * 1.5,
+            );
+            ctx.restore();
+          }
+
+          // 3. Exact TesifyV2 LyricStage!
+          if (rows.length > 0) {
+            const timeS = tSec - cfg.offsetMs / 1000;
+            const active = activeCueAt(cues, timeS);
+            const anchorY = h * 0.32;
+            const transS = Math.max(0.12, cfg.rowTransitionMs / 1000);
+            const staggerMs = Math.max(0, cfg.rowStaggerMs);
+            const mode = cfg.animationMode;
+
+            const sinceActiveChange = active >= 0 ? Math.max(0, timeS - cues[active].startS) : 10;
+            const prevActive = Math.max(-1, active - 1);
+            const pOp = EASE(sinceActiveChange / 0.4);
+            const pBlur = EASE(sinceActiveChange / 0.5);
+            const pScale = EASE_OUT(sinceActiveChange / 0.5);
+
+            const originRatioX =
+              resolvedAlign === 'center' ? 0.5 : resolvedAlign === 'right' ? 1 : 0;
+            const ascent = pxSize * 0.85;
+            const baseOffset = -(rows[0].offsetTop - anchorY);
+
+            const startI = Math.max(0, active - 6);
+            const endI = Math.min(rows.length, Math.max(8, active + 10));
+
+            ctx.font = fontStr;
+            ctx.textBaseline = 'alphabetic';
+
+            for (let i = startI; i < endI; i++) {
+              const row = rows[i];
+
+              let rowTranslateY = baseOffset;
+              for (let s = 1; s < rows.length; s++) {
+                const delta = -(rows[s].offsetTop - rows[s - 1].offsetTop);
+                const delayS = rowStaggerDelayMs(i, s, staggerMs) / 1000;
+                const dt = timeS - (cues[s].startS + delayS);
+                if (dt <= 0) break;
+                if (dt >= transS) rowTranslateY += delta;
+                else rowTranslateY += delta * EASE_DRAWER(dt / transS);
+              }
+
+              const screenY = row.offsetTop + rowTranslateY;
+              if (screenY > h + 100 || screenY + row.height < -140) continue;
+
+              const op0 = targetOpacity(i, prevActive, row.isCountdown, cfg);
+              const op1 = targetOpacity(i, active, row.isCountdown, cfg);
+              const rowOpacity = op0 + (op1 - op0) * pOp;
+              if (rowOpacity <= 0.005) continue;
+
+              const bl0 = targetBlur(i, prevActive, row.isCountdown, cfg, scaleFactor);
+              const bl1 = targetBlur(i, active, row.isCountdown, cfg, scaleFactor);
+              const rowBlur = bl0 + (bl1 - bl0) * pBlur;
+
+              const sc0 = targetScale(i, prevActive);
+              const sc1 = targetScale(i, active);
+              const rowScale = sc0 + (sc1 - sc0) * pScale;
+
+              const isActive = i === active;
+              const isPast = i < active;
+
+              const ox = lyricsX + lyricsW * originRatioX;
+              const oy = screenY + row.height * 0.5;
+
+              ctx.save();
+              ctx.filter = rowBlur >= 0.3 ? `blur(${rowBlur.toFixed(2)}px)` : 'none';
+              ctx.translate(ox, oy);
+              ctx.scale(rowScale, rowScale);
+              ctx.translate(-ox, -oy);
+
+              if (row.isCountdown) {
+                const rem = isActive
+                  ? Math.max(0, Math.ceil(row.endS - timeS))
+                  : isPast
+                    ? 0
+                    : Math.max(0, Math.ceil(row.endS - Math.max(0, row.startS)));
+                const label = `${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, '0')}`;
+                const rw = ctx.measureText(label).width;
+                const lx =
+                  resolvedAlign === 'center'
+                    ? lyricsX + (lyricsW - rw) * 0.5
+                    : resolvedAlign === 'right'
+                      ? lyricsX + Math.max(0, lyricsW - rw)
+                      : lyricsX;
+                ctx.globalAlpha = rowOpacity;
+                ctx.fillStyle = '#ffffff';
+                ctx.fillText(label, lx, screenY + 13 * scaleFactor + ascent);
+              } else {
+                for (const lt of row.letters) {
+                  const wordSpan = Math.max(0.001, lt.wordEndS - lt.wordStartS);
+                  const wProg = Math.max(0, Math.min(1, (timeS - lt.wordStartS) / wordSpan));
+                  const isSinging = isActive && timeS >= lt.wordStartS && timeS < lt.wordEndS;
+
+                  let letterAlpha = 1;
+                  if (mode === 'line' || isPast) {
+                    letterAlpha = 1;
+                  } else if (!isActive) {
+                    letterAlpha = 0.55;
+                  } else if (mode === 'word') {
+                    if (timeS >= lt.wordStartS) {
+                      const wp = EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.14));
+                      letterAlpha = 0.29 + 0.71 * wp;
+                    } else {
+                      letterAlpha = 0.29;
+                    }
+                  } else {
+                    const count = lt.wordLetterCount;
+                    const litPos = timeS < lt.wordStartS ? 0 : wProg * count + 0.35;
+                    const tLit = Math.max(0, Math.min(1, litPos - lt.letterIdx));
+                    const smooth = tLit * tLit * (3 - 2 * tLit);
+                    letterAlpha = 0.29 + 0.71 * smooth;
+                  }
+
+                  const liftY =
+                    isSinging && mode !== 'line'
+                      ? -1.8 * scaleFactor * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3))
+                      : 0;
+
+                  if (isSinging && mode !== 'line' && letterAlpha > 0.45) {
+                    ctx.shadowColor = 'rgba(255,255,255,0.34)';
+                    ctx.shadowBlur = 16 * scaleFactor;
+                  } else {
+                    ctx.shadowColor = 'transparent';
+                    ctx.shadowBlur = 0;
+                  }
+
+                  ctx.globalAlpha = Math.max(0, Math.min(1, rowOpacity * letterAlpha));
+                  ctx.fillStyle = '#ffffff';
+                  ctx.fillText(lt.ch, lyricsX + lt.x, screenY + lt.y + ascent + liftY);
+                }
+              }
+
+              ctx.restore();
+            }
+          }
+
+          ctx.restore();
+        }
+      }
+
+      rafId = requestAnimationFrame(drawFrame);
+    };
+
+    rafId = requestAnimationFrame(drawFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  const togglePlay = async () => {
+    const el = audioRef.current;
+    if (isPlaying) {
+      if (el) el.pause();
+      setUiSec(timeRef.current);
+      setIsPlaying(false);
+    } else {
+      if (el && audioInfo) {
+        if (Math.abs(el.currentTime - timeRef.current) > 0.15) {
+          el.currentTime = timeRef.current;
+        }
+        try {
+          await el.play();
+        } catch {
+          // fallback
+        }
+      }
+      setIsPlaying(true);
+    }
+  };
+
+  const handleSeek = (sec: number) => {
+    timeRef.current = sec;
+    setUiSec(sec);
+    if (audioRef.current && audioInfo) {
+      audioRef.current.currentTime = sec;
+    }
+  };
+
+  const handleRender = async () => {
+    setRenderError(null);
+    setRenderProgress(null);
+
+    try {
+      const defaultPath = await invoke<string>('get_default_output_path', {
+        title: title || 'lyrics',
+        artist: artist || '',
+      });
+      const chosenPath = await save({
+        defaultPath,
+        filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+      });
+      if (!chosenPath) return;
+
+      setRendering(true);
+
+      let resolvedAudioPath: string | null = audioInfo?.filePath ?? null;
+      let resolvedCoverPath: string | null = audioInfo?.coverPath ?? null;
+      if ((config.includeAudio && !resolvedAudioPath) || (config.showCover && !resolvedCoverPath)) {
+        const loaded = await loadAudio();
+        resolvedAudioPath = resolvedAudioPath ?? loaded?.filePath ?? null;
+        resolvedCoverPath = resolvedCoverPath ?? loaded?.coverPath ?? null;
+      }
+
+      await invoke<string>('render_lyrics_video', {
+        lines: source.lines,
+        config,
+        audioPath: config.includeAudio ? resolvedAudioPath : null,
+        coverPath: resolvedCoverPath,
+        title: title || null,
+        artist: artist || null,
+        durationSec: durationSec ?? null,
+        outputPath: chosenPath,
+      });
+    } catch (err) {
+      setRendering(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes('отменён')) {
+        setRenderError(msg);
+      }
+    }
+  };
+
+  const handleCancelRender = async () => {
+    await invoke('cancel_render');
+  };
+
+  const update = <K extends keyof AnimationConfig>(key: K, value: AnimationConfig[K]) => {
+    setConfig((prev) => ({ ...prev, [key]: value }));
+  };
+
+  return (
+    <div className="studio-page">
+      <div className="studio-topbar">
+        <button type="button" className="pill-btn" onClick={onBack}>
+          <ArrowLeft size={15} />
+          Назад к поиску
+        </button>
+
+        <div className="studio-track-pill">
+          <span className="studio-track-title">{title || 'Lyrics Studio'}</span>
+          {artist && <span className="studio-track-artist">{artist}</span>}
+        </div>
+
+        <div className="studio-audio-status">
+          {audioLoading ? (
+            <span className="badge plain">
+              <Loader2 size={12} className="spinner" />
+              Загрузка YT Music...
+            </span>
+          ) : audioInfo ? (
+            <span className="badge word">
+              <Music2 size={12} />
+              YT Music · {formatClock(audioInfo.durationSec)}
+            </span>
+          ) : (
+            <button type="button" className="pill-btn" onClick={loadAudio} title={audioError ?? ''}>
+              <RefreshCw size={13} />
+              Загрузить YT Music
+            </button>
+          )}
+        </div>
+      </div>
+
+      {audioInfo && (
+        <audio
+          ref={audioRef}
+          src={audioInfo.streamUrl}
+          preload="auto"
+          onEnded={() => setIsPlaying(false)}
+        />
+      )}
+
+      <div className="studio-grid">
+        <div className="studio-main">
+          <div className="preview-shell">
+            <canvas
+              ref={canvasRef}
+              className={`preview-canvas ${config.height > config.width ? 'vertical' : ''}`}
+            />
+          </div>
+
+          <div className="transport-bar">
+            <button
+              type="button"
+              className="play-btn"
+              onClick={togglePlay}
+              aria-label={isPlaying ? 'Пауза' : 'Воспроизвести'}
+            >
+              {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+            </button>
+
+            <span className="time-label">{formatClock(uiSec)}</span>
+
+            <input
+              type="range"
+              className="timeline-slider"
+              min={0}
+              max={totalDurationSec}
+              step={0.05}
+              value={Math.min(uiSec, totalDurationSec)}
+              onChange={(e) => handleSeek(Number(e.target.value))}
+            />
+
+            <span className="time-label">{formatClock(totalDurationSec)}</span>
+
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setMuted((m) => !m)}
+              title={muted ? 'Включить звук' : 'Выключить звук'}
+            >
+              {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+            </button>
+            <input
+              type="range"
+              className="vol-slider"
+              min={0}
+              max={1}
+              step={0.05}
+              value={muted ? 0 : volume}
+              onChange={(e) => {
+                setMuted(false);
+                setVolume(Number(e.target.value));
+              }}
+            />
+          </div>
+
+          {audioError && <div className="studio-note warn">{audioError}</div>}
+
+          <div className="render-card">
+            <div className="render-row">
+              <div className="render-presets">
+                {RESOLUTIONS.map((r) => (
+                  <button
+                    key={r.label}
+                    type="button"
+                    className={`mini-pill ${config.width === r.w && config.height === r.h ? 'active' : ''}`}
+                    onClick={() => setConfig((p) => ({ ...p, width: r.w, height: r.h }))}
+                    disabled={rendering}
+                  >
+                    {r.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={`mini-pill ${config.fps === 30 ? 'active' : ''}`}
+                  onClick={() => update('fps', 30)}
+                  disabled={rendering}
+                >
+                  30 fps
+                </button>
+                <button
+                  type="button"
+                  className={`mini-pill ${config.fps === 60 ? 'active' : ''}`}
+                  onClick={() => update('fps', 60)}
+                  disabled={rendering}
+                >
+                  60 fps
+                </button>
+              </div>
+
+              {rendering ? (
+                <button type="button" className="cancel-btn" onClick={handleCancelRender}>
+                  <Square size={13} />
+                  Отмена
+                </button>
+              ) : (
+                <button type="button" className="render-btn" onClick={handleRender}>
+                  <Film size={15} />
+                  Рендерить (Rust)
+                </button>
+              )}
+            </div>
+
+            {renderProgress && (
+              <div className="render-progress">
+                <div className="progress-track">
+                  <div
+                    className="progress-fill"
+                    style={{ width: `${Math.min(100, renderProgress.percent)}%` }}
+                  />
+                </div>
+                <div className="progress-meta">
+                  <span>
+                    {renderProgress.status === 'done'
+                      ? 'Готово'
+                      : renderProgress.message ||
+                        `Кадр ${renderProgress.frame} / ${renderProgress.totalFrames}`}
+                  </span>
+                  <span>
+                    {renderProgress.percent.toFixed(0)}% · {renderProgress.fps.toFixed(1)} fps
+                  </span>
+                </div>
+
+                {renderProgress.status === 'done' && (
+                  <div className="done-actions">
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => openPath(renderProgress.outputPath)}
+                    >
+                      <Play size={13} />
+                      Открыть видео
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => revealItemInDir(renderProgress.outputPath)}
+                    >
+                      <FolderOpen size={13} />
+                      Показать в папке
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {renderError && <div className="studio-note error">{renderError}</div>}
+          </div>
+        </div>
+
+        <aside className="studio-controls">
+          <div className="controls-header">
+            <div className="segmented full">
+              <button
+                type="button"
+                className={tab === 'motion' ? 'active' : ''}
+                onClick={() => setTab('motion')}
+              >
+                Анимация
+              </button>
+              <button
+                type="button"
+                className={tab === 'style' ? 'active' : ''}
+                onClick={() => setTab('style')}
+              >
+                Внешний вид
+              </button>
+              <button
+                type="button"
+                className={tab === 'export' ? 'active' : ''}
+                onClick={() => setTab('export')}
+              >
+                Тайминг
+              </button>
+            </div>
+          </div>
+
+          <div className="controls-body">
+            {tab === 'motion' && (
+              <>
+                <div className="control-field">
+                  <div className="control-label">
+                    <span>Режим подсветки (TesifyV2)</span>
+                  </div>
+                  <div className="segmented full">
+                    <button
+                      type="button"
+                      className={config.animationMode === 'letter' ? 'active' : ''}
+                      onClick={() => update('animationMode', 'letter')}
+                    >
+                      Побуквенно
+                    </button>
+                    <button
+                      type="button"
+                      className={config.animationMode === 'word' ? 'active' : ''}
+                      onClick={() => update('animationMode', 'word')}
+                    >
+                      Пословно
+                    </button>
+                    <button
+                      type="button"
+                      className={config.animationMode === 'line' ? 'active' : ''}
+                      onClick={() => update('animationMode', 'line')}
+                    >
+                      Построчно
+                    </button>
+                  </div>
+                </div>
+
+                <SliderControl
+                  label="Переход строк (--ease-drawer)"
+                  value={config.rowTransitionMs}
+                  min={240}
+                  max={1200}
+                  step={20}
+                  display={`${config.rowTransitionMs} ms`}
+                  onChange={(v) => update('rowTransitionMs', v)}
+                />
+                <SliderControl
+                  label="Каскад строк (stagger)"
+                  value={config.rowStaggerMs}
+                  min={0}
+                  max={140}
+                  step={5}
+                  display={`${config.rowStaggerMs} ms`}
+                  onChange={(v) => update('rowStaggerMs', v)}
+                />
+                <SliderControl
+                  label="Макс. блюр дальних строк"
+                  value={config.maxLineBlurPx}
+                  min={0}
+                  max={12}
+                  step={0.5}
+                  display={`${config.maxLineBlurPx.toFixed(1)} px`}
+                  onChange={(v) => update('maxLineBlurPx', v)}
+                />
+                <SliderControl
+                  label="Мин. прозрачность спетых строк"
+                  value={config.pastMinOpacity}
+                  min={0}
+                  max={0.5}
+                  step={0.02}
+                  display={`${Math.round(config.pastMinOpacity * 100)}%`}
+                  onChange={(v) => update('pastMinOpacity', v)}
+                />
+                <SliderControl
+                  label="Прозрачность будущих строк"
+                  value={config.upcomingBaseOpacity}
+                  min={0.25}
+                  max={0.85}
+                  step={0.02}
+                  display={`${Math.round(config.upcomingBaseOpacity * 100)}%`}
+                  onChange={(v) => update('upcomingBaseOpacity', v)}
+                />
+              </>
+            )}
+
+            {tab === 'style' && (
+              <>
+                <label className="toggle-row">
+                  <span>Обложка и название слева</span>
+                  <input
+                    type="checkbox"
+                    checked={config.showCover}
+                    onChange={(e) => update('showCover', e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Живой фон из обложки (3 орбиты)</span>
+                  <input
+                    type="checkbox"
+                    checked={config.animatedBackground}
+                    onChange={(e) => update('animatedBackground', e.target.checked)}
+                  />
+                </label>
+
+                <div className="control-field">
+                  <div className="control-label">
+                    <span>Шрифт</span>
+                  </div>
+                  <select
+                    className="select-pill"
+                    value={config.fontFamily}
+                    onChange={(e) => update('fontFamily', e.target.value)}
+                  >
+                    <option value="Manrope">Manrope (TesifyV2)</option>
+                    <option value="Segoe UI">Segoe UI</option>
+                    <option value="Arial">Arial</option>
+                    <option value="Calibri">Calibri</option>
+                    <option value="Verdana">Verdana</option>
+                    <option value="Georgia">Georgia</option>
+                  </select>
+                </div>
+
+                <div className="control-field">
+                  <div className="control-label">
+                    <span>Выравнивание</span>
+                  </div>
+                  <div className="segmented full">
+                    <button
+                      type="button"
+                      className={config.textAlign === 'auto' ? 'active' : ''}
+                      onClick={() => update('textAlign', 'auto')}
+                    >
+                      Авто
+                    </button>
+                    <button
+                      type="button"
+                      className={config.textAlign === 'left' ? 'active' : ''}
+                      onClick={() => update('textAlign', 'left')}
+                    >
+                      Слева
+                    </button>
+                    <button
+                      type="button"
+                      className={config.textAlign === 'center' ? 'active' : ''}
+                      onClick={() => update('textAlign', 'center')}
+                    >
+                      Центр
+                    </button>
+                  </div>
+                </div>
+
+                <SliderControl
+                  label="Размер текста"
+                  value={config.textScale}
+                  min={70}
+                  max={150}
+                  step={5}
+                  display={`${config.textScale}%`}
+                  onChange={(v) => update('textScale', v)}
+                />
+                <SliderControl
+                  label="Размер обложки"
+                  value={config.coverScale}
+                  min={60}
+                  max={125}
+                  step={5}
+                  display={`${config.coverScale}%`}
+                  onChange={(v) => update('coverScale', v)}
+                />
+              </>
+            )}
+
+            {tab === 'export' && (
+              <>
+                <SliderControl
+                  label="Сдвиг синхронизации"
+                  value={config.offsetMs}
+                  min={-2000}
+                  max={2000}
+                  step={25}
+                  display={`${config.offsetMs > 0 ? '+' : ''}${config.offsetMs} ms`}
+                  onChange={(v) => update('offsetMs', v)}
+                />
+
+                <div className="control-field">
+                  <div className="control-label">
+                    <span>Отрезок для рендера (сек, пусто = весь трек)</span>
+                  </div>
+                  <div className="trim-row">
+                    <input
+                      type="number"
+                      className="extra-input"
+                      placeholder="Начало (0)"
+                      min={0}
+                      max={totalDurationSec}
+                      value={config.startSec ?? ''}
+                      onChange={(e) =>
+                        update('startSec', e.target.value === '' ? null : Number(e.target.value))
+                      }
+                    />
+                    <input
+                      type="number"
+                      className="extra-input"
+                      placeholder={`Конец (${Math.round(totalDurationSec)})`}
+                      min={0}
+                      max={totalDurationSec}
+                      value={config.endSec ?? ''}
+                      onChange={(e) =>
+                        update('endSec', e.target.value === '' ? null : Number(e.target.value))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <label className="toggle-row">
+                  <span>Добавить аудио из YouTube Music</span>
+                  <input
+                    type="checkbox"
+                    checked={config.includeAudio}
+                    onChange={(e) => update('includeAudio', e.target.checked)}
+                  />
+                </label>
+
+                <button
+                  type="button"
+                  className="pill-btn full-width"
+                  onClick={() => setConfig(DEFAULT_ANIMATION_CONFIG)}
+                >
+                  <RotateCcw size={13} />
+                  Сбросить к стандарту TesifyV2
+                </button>
+              </>
+            )}
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function SliderControl({
+  label,
+  value,
+  min,
+  max,
+  step,
+  display,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  display: string;
+  onChange: (val: number) => void;
+}) {
+  return (
+    <div className="control-field">
+      <div className="control-label">
+        <span>{label}</span>
+        <span className="control-val">{display}</span>
+      </div>
+      <input
+        type="range"
+        className="studio-slider"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
+    </div>
+  );
+}
