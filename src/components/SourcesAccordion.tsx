@@ -65,42 +65,45 @@ export function SourcesAccordion({
         </span>
       </button>
 
-      {expanded && (
-        <div className="sources-list" role="list">
-          {sources.map((src) => {
-            const clickable = src.status === 'found';
-            const isSelected = src.id === selectedSourceId;
-            return (
-              <button
-                key={src.id}
-                type="button"
-                className={`source-row ${isSelected ? 'selected' : ''}`}
-                disabled={!clickable}
-                onClick={() => clickable && onSelectSource(src.id)}
-              >
-                <div className="source-row-left">
-                  <span className="source-name">{src.name}</span>
-                  {src.format && <span className="source-format">{src.format}</span>}
-                </div>
-                <div className="source-row-right">
-                  {clickable && (
-                    <span className="source-stat">
-                      {src.syncType === 'word'
-                        ? `${src.wordCount} сл.`
-                        : `${src.lineCount} стр.`}
+      <div className={`sources-collapse ${expanded ? 'open' : ''}`} aria-hidden={!expanded}>
+        <div className="sources-collapse-inner">
+          <div className="sources-list" role="list">
+            {sources.map((src) => {
+              const clickable = src.status === 'found';
+              const isSelected = src.id === selectedSourceId;
+              return (
+                <button
+                  key={src.id}
+                  type="button"
+                  className={`source-row ${isSelected ? 'selected' : ''}`}
+                  disabled={!clickable}
+                  tabIndex={expanded && clickable ? 0 : -1}
+                  onClick={() => clickable && onSelectSource(src.id)}
+                >
+                  <div className="source-row-left">
+                    <span className="source-name">{src.name}</span>
+                    {src.format && <span className="source-format">{src.format}</span>}
+                  </div>
+                  <div className="source-row-right">
+                    {clickable && (
+                      <span className="source-stat">
+                        {src.syncType === 'word'
+                          ? `${src.wordCount} сл.`
+                          : `${src.lineCount} стр.`}
+                      </span>
+                    )}
+                    <span className="source-stat">{src.latencyMs}ms</span>
+                    <span className={`badge ${src.syncType}`}>
+                      {src.syncType !== 'none' && <span className="badge-dot" />}
+                      {syncLabel(src.syncType)}
                     </span>
-                  )}
-                  <span className="source-stat">{src.latencyMs}ms</span>
-                  <span className={`badge ${src.syncType}`}>
-                    {src.syncType !== 'none' && <span className="badge-dot" />}
-                    {syncLabel(src.syncType)}
-                  </span>
-                </div>
-              </button>
-            );
-          })}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   );
 }

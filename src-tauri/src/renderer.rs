@@ -62,6 +62,8 @@ pub struct AnimationConfig {
     pub show_romanization: bool,
     #[serde(default)]
     pub transparent_background: bool,
+    #[serde(default)]
+    pub intro_outro_split: bool,
     #[serde(default = "default_640")]
     pub row_transition_ms: f32,
     #[serde(default = "default_45")]
@@ -457,6 +459,7 @@ fn build_lyric_cues(
     split_bg_vocals: bool,
     duet_alignment: bool,
     show_romanization: bool,
+    suppress_initial_countdown: bool,
 ) -> Vec<Cue> {
     let mut cues: Vec<Cue> = Vec::new();
     let mut sung_until = -offset_s;
@@ -514,7 +517,7 @@ fn build_lyric_cues(
             continue;
         }
 
-        if start_s - sung_until > 5.0 {
+        if start_s - sung_until > 5.0 && !(suppress_initial_countdown && cues.is_empty()) {
             cues.push(Cue {
                 start_s: sung_until,
                 end_s: start_s,
@@ -1885,6 +1888,96 @@ impl FrameCanvas {
         }
     }
 
+    /// Bilinear transformed blit of premultiplied `StaticOverlay` around its center (for intro/outro hero glide)
+    #[allow(clippy::too_many_arguments)]
+    fn blit_overlay_transformed(
+        &mut self,
+        fw: usize,
+        fh: usize,
+        ov: &StaticOverlay,
+        dx: f32,
+        dy: f32,
+        scale: f32,
+    ) {
+        if dx.abs() < 0.25 && dy.abs() < 0.25 && (scale - 1.0).abs() < 0.002 {
+            self.blit_overlay(fw, fh, ov);
+            return;
+        }
+        let cx_local = ov.w as f32 * 0.5;
+        let cy_local = ov.h as f32 * 0.5;
+        let cx_dst = ov.x as f32 + cx_local + dx;
+        let cy_dst = ov.y as f32 + cy_local + dy;
+
+        let x_min = (cx_dst - cx_local * scale).floor().max(0.0) as usize;
+        let x_max = (cx_dst + cx_local * scale).ceil().min(fw as f32) as usize;
+        let y_min = (cy_dst - cy_local * scale).floor().max(0.0) as usize;
+        let y_max = (cy_dst + cy_local * scale).ceil().min(fh as f32) as usize;
+        if x_min >= x_max || y_min >= y_max {
+            return;
+        }
+
+        let inv_s = 1.0 / scale.max(0.05);
+        let ow = ov.w;
+        let oh = ov.h;
+        let owm1 = (ow - 1) as i32;
+        let ohm1 = (oh - 1) as i32;
+
+        for fy in y_min..y_max {
+            let sy = (fy as f32 + 0.5 - cy_dst) * inv_s + cy_local - 0.5;
+            let y0 = sy.floor() as i32;
+            if y0 < 0 || y0 >= ohm1 { continue; }
+            let wy = (sy - y0 as f32).clamp(0.0, 1.0);
+            let iy0 = y0 as usize * ow;
+            let iy1 = (y0 as usize + 1) * ow;
+
+            for fx in x_min..x_max {
+                let sx = (fx as f32 + 0.5 - cx_dst) * inv_s + cx_local - 0.5;
+                let x0 = sx.floor() as i32;
+                if x0 < 0 || x0 >= owm1 { continue; }
+                let wx = (sx - x0 as f32).clamp(0.0, 1.0);
+                let xu = x0 as usize;
+                let i00 = (iy0 + xu) * 4;
+                let i10 = (iy0 + xu + 1) * 4;
+                let i01 = (iy1 + xu) * 4;
+                let i11 = (iy1 + xu + 1) * 4;
+
+                let a00 = ov.rgba[i00 + 3] as f32;
+                let a10 = ov.rgba[i10 + 3] as f32;
+                let a01 = ov.rgba[i01 + 3] as f32;
+                let a11 = ov.rgba[i11 + 3] as f32;
+                if a00 + a10 + a01 + a11 <= 0.5 { continue; }
+
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+
+                let sr = (ov.rgba[i00] as f32 * w00 + ov.rgba[i10] as f32 * w10 + ov.rgba[i01] as f32 * w01 + ov.rgba[i11] as f32 * w11).round() as u32;
+                let sg = (ov.rgba[i00 + 1] as f32 * w00 + ov.rgba[i10 + 1] as f32 * w10 + ov.rgba[i01 + 1] as f32 * w01 + ov.rgba[i11 + 1] as f32 * w11).round() as u32;
+                let sb = (ov.rgba[i00 + 2] as f32 * w00 + ov.rgba[i10 + 2] as f32 * w10 + ov.rgba[i01 + 2] as f32 * w01 + ov.rgba[i11 + 2] as f32 * w11).round() as u32;
+                let sa = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11).round().min(255.0) as u32;
+                if sa == 0 { continue; }
+                let inv = 255 - sa;
+
+                match self {
+                    FrameCanvas::Rgb(frame) => {
+                        let fidx = (fy * fw + fx) * 3;
+                        frame[fidx] = (sr + ((frame[fidx] as u32 * inv + 128) >> 8)).min(255) as u8;
+                        frame[fidx + 1] = (sg + ((frame[fidx + 1] as u32 * inv + 128) >> 8)).min(255) as u8;
+                        frame[fidx + 2] = (sb + ((frame[fidx + 2] as u32 * inv + 128) >> 8)).min(255) as u8;
+                    }
+                    FrameCanvas::Rgba(frame) => {
+                        let fidx = (fy * fw + fx) * 4;
+                        frame[fidx] = (sr + ((frame[fidx] as u32 * inv + 128) >> 8)).min(255) as u8;
+                        frame[fidx + 1] = (sg + ((frame[fidx + 1] as u32 * inv + 128) >> 8)).min(255) as u8;
+                        frame[fidx + 2] = (sb + ((frame[fidx + 2] as u32 * inv + 128) >> 8)).min(255) as u8;
+                        frame[fidx + 3] = (sa + ((frame[fidx + 3] as u32 * inv + 128) >> 8)).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn blit_white_alpha(
         &mut self,
@@ -2349,10 +2442,43 @@ fn target_scale(i: usize, active: isize) -> f32 {
     if i as isize == active { 1.0 } else { 0.965 }
 }
 
+#[inline]
+fn intro_outro_progress(t_s: f64, first_lyric_t: f64, last_lyric_end_t: f64, enabled: bool) -> (f32, f32) {
+    if !enabled {
+        return (1.0, 1.0);
+    }
+    let intro_dur = if first_lyric_t < 1.2 {
+        (first_lyric_t * 0.85).clamp(0.55, 0.95)
+    } else {
+        0.95
+    };
+    let intro_start = if first_lyric_t < 1.2 {
+        0.0
+    } else {
+        (first_lyric_t - 1.05).max(0.35)
+    };
+    let outro_dur = 1.05;
+    let outro_start = last_lyric_end_t + 0.45;
+
+    let p_intro = CubicBezier::EASE_DRAWER.eval(((t_s - intro_start) / intro_dur).clamp(0.0, 1.0));
+    let p_outro = CubicBezier::EASE_DRAWER.eval(((t_s - outro_start) / outro_dur).clamp(0.0, 1.0));
+    let cover_split = (p_intro * (1.0 - p_outro)) as f32;
+
+    let l_in = CubicBezier::EASE_DRAWER
+        .eval(((t_s - (intro_start + 0.10)) / (intro_dur * 0.92)).clamp(0.0, 1.0));
+    let l_out = CubicBezier::EASE_DRAWER
+        .eval(((t_s - (outro_start - 0.08)) / (outro_dur * 0.82)).clamp(0.0, 1.0));
+    let lyrics_vis = (l_in * (1.0 - l_out)) as f32;
+
+    (cover_split, lyrics_vis)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_frame(
     t_s: f64,
     total_dur_s: f64,
+    first_lyric_t: f64,
+    last_lyric_end_t: f64,
     cfg: &AnimationConfig,
     cues: &[Cue],
     baked: &BakedLayout,
@@ -2370,6 +2496,8 @@ fn render_frame(
     scale_factor: f32,
     px_size: f32,
     ascent: f32,
+    left_col_x: f32,
+    left_col_w: f32,
     lyrics_x: f32,
     lyrics_w: f32,
     resolved_align: &str,
@@ -2389,9 +2517,29 @@ fn render_frame(
         FrameCanvas::Rgb(rgb)
     };
 
+    let (cover_split, lyrics_vis) = intro_outro_progress(
+        t_s,
+        first_lyric_t,
+        last_lyric_end_t,
+        cfg.intro_outro_split && cfg.show_cover,
+    );
+
     // Static cover/title overlay (landscape left column OR portrait 9:16 top header)
     if let Some(ov) = static_overlay {
-        canvas.blit_overlay(w, h, ov);
+        if cover_split < 0.999 {
+            if is_portrait {
+                let dy = ((h as f32) * 0.36 - 88.0 * scale_factor) * (1.0 - cover_split);
+                let sc = 1.0 + 0.16 * (1.0 - cover_split);
+                canvas.blit_overlay_transformed(w, h, ov, 0.0, dy, sc);
+            } else {
+                let left_center_x = left_col_x + left_col_w * 0.5;
+                let dx = ((w as f32) * 0.5 - left_center_x) * (1.0 - cover_split);
+                let sc = 1.0 + 0.08 * (1.0 - cover_split);
+                canvas.blit_overlay_transformed(w, h, ov, dx, 0.0, sc);
+            }
+        } else {
+            canvas.blit_overlay(w, h, ov);
+        }
     }
 
     // Portrait 9:16 bottom progress bar
@@ -2412,9 +2560,21 @@ fn render_frame(
     }
 
     let rows = &baked.rows;
-    if rows.is_empty() {
+    if rows.is_empty() || lyrics_vis <= 0.004 {
         return canvas.into_bytes();
     }
+
+    let lyrics_slide_x = if !is_portrait && lyrics_vis < 0.999 {
+        ((w as f32) * 0.5 - (lyrics_x + lyrics_w * 0.38)) * 0.55 * (1.0 - lyrics_vis)
+    } else {
+        0.0
+    };
+    let lyrics_slide_y = if is_portrait && lyrics_vis < 0.999 {
+        72.0 * scale_factor * (1.0 - lyrics_vis)
+    } else {
+        0.0
+    };
+    let eff_lyrics_x = lyrics_x + lyrics_slide_x;
 
     let time_s = t_s - (cfg.offset_ms as f64 / 1000.0);
     let active = active_cue_at(cues, time_s);
@@ -2462,19 +2622,19 @@ fn render_frame(
             }
         }
 
-        let screen_y = row.offset_top + row_translate_y;
+        let screen_y = row.offset_top + row_translate_y + lyrics_slide_y;
         if screen_y > h as f32 + 100.0 || screen_y + row.height < -140.0 {
             continue;
         }
 
-        // Smooth vertical viewport clipping for 9:16 so lyrics never overlap top header or bottom bar!
-        let viewport_fade = if is_portrait && cfg.show_cover {
+        // Smooth vertical viewport clipping for 9:16 + intro/outro fade!
+        let viewport_fade = (if is_portrait && cfg.show_cover {
             let top_f = ((screen_y - portrait_top_clip) / fade_zone).clamp(0.0, 1.0);
             let bot_f = ((portrait_bottom_clip - (screen_y + row.height)) / fade_zone).clamp(0.0, 1.0);
             top_f.min(bot_f)
         } else {
             1.0
-        };
+        }) * lyrics_vis;
         if viewport_fade <= 0.005 {
             continue;
         }
@@ -2541,7 +2701,7 @@ fn render_frame(
             }
             canvas.blit_white_alpha(
                 w, h, &mask, mw, mh,
-                lyrics_x + x_start - pad as f32, screen_y - pad as f32,
+                eff_lyrics_x + x_start - pad as f32, screen_y - pad as f32,
                 pad as f32 + rw * origin_ratio_x, pad as f32 + row.height * 0.5,
                 row_scale, row_opacity * viewport_fade,
             );
@@ -2554,7 +2714,7 @@ fn render_frame(
 
         let origin_x_in_mask = (lyrics_w * origin_ratio_x) - row.bbox_x as f32 + row.pad as f32;
         let origin_y_in_mask = row.pad as f32 + row.height * 0.5;
-        let dest_x = lyrics_x + row.bbox_x as f32 - row.pad as f32;
+        let dest_x = eff_lyrics_x + row.bbox_x as f32 - row.pad as f32;
         let dest_y = screen_y - row.pad as f32;
 
         // FAST PATH for ALL inactive rows (or line-mode active row):
@@ -2776,7 +2936,19 @@ where
         config.split_bg_vocals,
         config.duet_alignment,
         config.show_romanization,
+        config.intro_outro_split && config.show_cover,
     );
+    let first_lyric_t = cues
+        .iter()
+        .find(|c| matches!(c.kind, CueKind::Lyrics { .. }))
+        .map(|c| c.start_s + offset_s)
+        .unwrap_or(0.0);
+    let last_lyric_end_t = cues
+        .iter()
+        .rev()
+        .find(|c| matches!(c.kind, CueKind::Lyrics { .. }))
+        .map(|c| c.end_s + offset_s)
+        .unwrap_or(30.0);
     let pad_v = 13.0 * scale_factor;
     let top_pad = 64.0 * scale_factor;
     let baked = layout_and_bake_rows(
@@ -2851,7 +3023,11 @@ where
         (build_tesify_base_bg_rgb(bg_w, bg_h), build_tesify_shade_alpha(bg_w, bg_h))
     };
 
-    let last_end_sec = cues.last().map(|c| c.end_s + 2.5).unwrap_or(30.0);
+    let last_end_sec = if config.intro_outro_split && config.show_cover {
+        (last_lyric_end_t + 2.8).max(cues.last().map(|c| c.end_s + 2.5).unwrap_or(30.0))
+    } else {
+        cues.last().map(|c| c.end_s + 2.5).unwrap_or(30.0)
+    };
     let start_sec = config.start_sec.unwrap_or(0.0).max(0.0);
     let end_sec = config
         .end_sec
@@ -3043,6 +3219,8 @@ where
                 render_frame(
                     t_s,
                     last_end_sec,
+                    first_lyric_t,
+                    last_lyric_end_t,
                     config,
                     &cues,
                     &baked,
@@ -3060,6 +3238,8 @@ where
                     scale_factor,
                     px_size,
                     ascent,
+                    left_col_x,
+                    left_col_w,
                     lyrics_x,
                     lyrics_w,
                     resolved_align,
@@ -3175,7 +3355,7 @@ mod tests {
             },
         ];
 
-        let cues = build_lyric_cues(&lines, 0.0, true, true, true);
+        let cues = build_lyric_cues(&lines, 0.0, true, true, true, false);
         assert_eq!(cues.len(), 2, "Overlapping parenthesized line should merge into previous cue");
 
         match &cues[0].kind {
@@ -3259,6 +3439,7 @@ mod tests {
             duet_alignment: true,
             show_romanization: true,
             transparent_background: true,
+            intro_outro_split: true,
             row_transition_ms: 640.0,
             row_stagger_ms: 45.0,
             max_line_blur_px: 2.5,

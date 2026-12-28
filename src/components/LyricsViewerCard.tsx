@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Check, Copy, Sparkles } from 'lucide-react';
 import type { ProviderResult } from '../types';
+import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
 import { syncLabel } from './SourcesAccordion';
 
 interface LyricsViewerCardProps {
@@ -42,9 +43,18 @@ export function LyricsViewerCard({
   const artist = source.matchedArtist || resolvedArtist;
   const durStr = formatDuration(source.matchedDurationSec ?? resolvedDurationSec);
 
+  const viewOptions = useMemo<SegmentedOption<ViewMode>[]>(() => {
+    const opts: SegmentedOption<ViewMode>[] = [{ value: 'clean', label: 'Текст' }];
+    if (source.syncType !== 'plain') opts.push({ value: 'timed', label: 'Тайминги' });
+    if (source.raw) opts.push({ value: 'raw', label: source.format || 'Сырой' });
+    return opts;
+  }, [source.syncType, source.raw, source.format]);
+
+  const activeMode: ViewMode = viewOptions.some((o) => o.value === mode) ? mode : 'clean';
+
   const handleCopy = async () => {
     const content =
-      mode === 'raw' && source.raw
+      activeMode === 'raw' && source.raw
         ? source.raw
         : source.lines.map((l) => l.text).join('\n');
     try {
@@ -78,39 +88,12 @@ export function LyricsViewerCard({
             Сгенерировать Lyrics
           </button>
 
-          <div className="segmented" role="tablist" aria-label="Режим отображения">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'clean'}
-              className={mode === 'clean' ? 'active' : ''}
-              onClick={() => setMode('clean')}
-            >
-              Текст
-            </button>
-            {source.syncType !== 'plain' && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'timed'}
-                className={mode === 'timed' ? 'active' : ''}
-                onClick={() => setMode('timed')}
-              >
-                Тайминги
-              </button>
-            )}
-            {source.raw && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'raw'}
-                className={mode === 'raw' ? 'active' : ''}
-                onClick={() => setMode('raw')}
-              >
-                {source.format || 'Сырой'}
-              </button>
-            )}
-          </div>
+          <SegmentedControl
+            options={viewOptions}
+            value={activeMode}
+            onChange={setMode}
+            ariaLabel="Режим отображения"
+          />
 
           <button type="button" className="pill-btn" onClick={handleCopy}>
             {copied ? <Check size={14} /> : <Copy size={14} />}
@@ -120,7 +103,7 @@ export function LyricsViewerCard({
       </div>
 
       <div className="lyrics-body">
-        {mode === 'raw' && source.raw ? (
+        {activeMode === 'raw' && source.raw ? (
           <pre className="raw-pre">{source.raw}</pre>
         ) : (
           <div className="lyrics-lines">
@@ -129,7 +112,7 @@ export function LyricsViewerCard({
                 key={`${line.timeMs}-${idx}`}
                 className={`lyric-line ${line.alignment === 'end' ? 'align-end' : ''}`}
               >
-                {mode === 'timed' && source.syncType !== 'plain' && (
+                {activeMode === 'timed' && source.syncType !== 'plain' && (
                   <span className="line-time">{formatMs(line.timeMs)}</span>
                 )}
                 <div className="line-content">

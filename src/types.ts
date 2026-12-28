@@ -112,6 +112,7 @@ export interface AnimationConfig {
   duetAlignment: boolean;
   showRomanization: boolean;
   transparentBackground: boolean;
+  introOutroSplit: boolean;
   rowTransitionMs: number;
   rowStaggerMs: number;
   maxLineBlurPx: number;
@@ -148,6 +149,7 @@ export const DEFAULT_ANIMATION_CONFIG: AnimationConfig = {
   duetAlignment: true,
   showRomanization: false,
   transparentBackground: false,
+  introOutroSplit: false,
   rowTransitionMs: 640,
   rowStaggerMs: 45,
   maxLineBlurPx: 2.5,

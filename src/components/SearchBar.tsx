@@ -228,26 +228,30 @@ export function SearchBar({ loading, onSearch }: SearchBarProps) {
         </div>
       )}
 
-      {showExtras && (
-        <div className="extra-fields">
-          <input
-            type="text"
-            className="extra-input"
-            value={artist}
-            onChange={(e) => setArtist(e.target.value)}
-            placeholder="Автор (необязательно)"
-            aria-label="Автор"
-          />
-          <input
-            type="text"
-            className="extra-input"
-            value={duration}
-            onChange={(e) => setDuration(e.target.value)}
-            placeholder="Длительность 3:20"
-            aria-label="Длительность"
-          />
+      <div className={`extra-fields-collapse ${showExtras ? 'open' : ''}`} aria-hidden={!showExtras}>
+        <div className="extra-fields-inner">
+          <div className="extra-fields">
+            <input
+              type="text"
+              className="extra-input"
+              value={artist}
+              onChange={(e) => setArtist(e.target.value)}
+              placeholder="Автор (необязательно)"
+              aria-label="Автор"
+              tabIndex={showExtras ? 0 : -1}
+            />
+            <input
+              type="text"
+              className="extra-input"
+              value={duration}
+              onChange={(e) => setDuration(e.target.value)}
+              placeholder="Длительность 3:20"
+              aria-label="Длительность"
+              tabIndex={showExtras ? 0 : -1}
+            />
+          </div>
         </div>
-      )}
+      </div>
     </form>
   );
 }

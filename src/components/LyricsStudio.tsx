@@ -26,11 +26,14 @@ import {
   type AudioSearchCandidate,
   type AudioTrackInfo,
   type LyricLine,
+  type LyricsAlign,
+  type LyricsAnimationMode,
   type ProviderResult,
   type RenderProgressEvent,
   type ResolvedTrackLink,
 } from '../types';
 import { buildTranscription } from '../utils/translit';
+import { SegmentedControl } from './SegmentedControl';
 
 interface LyricsStudioProps {
   source: ProviderResult;
@@ -144,6 +147,8 @@ interface LayoutCache {
   lyricsX: number;
   lyricsW: number;
   resolvedAlign: 'left' | 'center' | 'right';
+  firstLyricT: number;
+  lastLyricEndT: number;
   cues: Cue[];
   rows: LayoutRow[];
 }
@@ -307,6 +312,7 @@ function buildLyricCues(
   splitBgVocals: boolean,
   duetAlignment: boolean,
   showRomanization: boolean,
+  suppressInitialCountdown: boolean,
 ): Cue[] {
   const cues: Cue[] = [];
   let sungUntil = -offsetS;
@@ -347,7 +353,7 @@ function buildLyricCues(
 
     if (mainWords.length === 0 && bgWords.length === 0) continue;
 
-    if (startS - sungUntil > 5) {
+    if (startS - sungUntil > 5 && !(suppressInitialCountdown && cues.length === 0)) {
       cues.push({
         startS: sungUntil,
         endS: startS,
@@ -474,6 +480,60 @@ const QUALITY_TIERS = [
 ] as const;
 
 const FPS_OPTIONS = [30, 60, 120] as const;
+
+const ASPECT_OPTIONS = [
+  { value: 'landscape', label: '16:9' },
+  { value: 'portrait', label: '9:16' },
+] as const;
+
+const QUALITY_OPTIONS = QUALITY_TIERS.map((q) => ({ value: q.id, label: q.label }));
+const FPS_SEG_OPTIONS = FPS_OPTIONS.map((f) => ({ value: f, label: `${f} fps` }));
+
+const TAB_OPTIONS = [
+  { value: 'motion' as const, label: 'Анимация' },
+  { value: 'style' as const, label: 'Внешний вид' },
+  { value: 'export' as const, label: 'Тайминг' },
+];
+
+const ANIM_MODE_OPTIONS: ReadonlyArray<{ value: LyricsAnimationMode; label: string }> = [
+  { value: 'letter', label: 'Побуквенно' },
+  { value: 'word', label: 'Пословно' },
+  { value: 'line', label: 'Построчно' },
+];
+
+const ALIGN_OPTIONS: ReadonlyArray<{ value: LyricsAlign; label: string }> = [
+  { value: 'auto', label: 'Авто' },
+  { value: 'left', label: 'Слева' },
+  { value: 'center', label: 'Центр' },
+];
+
+const PICKER_SOURCE_OPTIONS = [
+  { value: 'youtube_music' as const, label: 'YouTube Music' },
+  { value: 'youtube' as const, label: 'YouTube' },
+];
+
+function introOutroProgress(
+  tS: number,
+  firstLyricT: number,
+  lastLyricEndT: number,
+  enabled: boolean,
+): { coverSplit: number; lyricsVis: number } {
+  if (!enabled) return { coverSplit: 1, lyricsVis: 1 };
+  const introDur = firstLyricT < 1.2 ? Math.max(0.55, Math.min(0.95, firstLyricT * 0.85)) : 0.95;
+  const introStart = firstLyricT < 1.2 ? 0 : Math.max(0.35, firstLyricT - 1.05);
+  const outroDur = 1.05;
+  const outroStart = lastLyricEndT + 0.45;
+
+  const pIntro = EASE_DRAWER(Math.max(0, Math.min(1, (tS - introStart) / introDur)));
+  const pOutro = EASE_DRAWER(Math.max(0, Math.min(1, (tS - outroStart) / outroDur)));
+  const coverSplit = pIntro * (1 - pOutro);
+
+  const lIn = EASE_DRAWER(Math.max(0, Math.min(1, (tS - (introStart + 0.1)) / (introDur * 0.92))));
+  const lOut = EASE_DRAWER(Math.max(0, Math.min(1, (tS - (outroStart - 0.08)) / (outroDur * 0.82))));
+  const lyricsVis = lIn * (1 - lOut);
+
+  return { coverSplit, lyricsVis };
+}
 
 function isTrackUrlInput(raw: string): boolean {
   const s = raw.trim();
@@ -822,13 +882,19 @@ export function LyricsStudio({
     const romanPxSize = Math.max(8, pxSize * 0.48);
     const romanFontStr = `500 ${romanPxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
 
+    const offsetS = config.offsetMs / 1000;
     const cues = buildLyricCues(
       source.lines,
-      config.offsetMs / 1000,
+      offsetS,
       config.splitBgVocals,
       config.duetAlignment,
       config.showRomanization,
+      config.introOutroSplit && config.showCover,
     );
+    const firstLyricCue = cues.find((c) => !c.isCountdown);
+    const lastLyricCue = [...cues].reverse().find((c) => !c.isCountdown);
+    const firstLyricT = firstLyricCue ? firstLyricCue.startS + offsetS : 0;
+    const lastLyricEndT = lastLyricCue ? lastLyricCue.endS + offsetS : 30;
     const hasAnyDuet = cues.some((c) => !c.isCountdown && c.isDuetRight);
     const padV = 13 * scaleFactor;
     const topPad = 64 * scaleFactor;
@@ -1079,6 +1145,8 @@ export function LyricsStudio({
       lyricsX,
       lyricsW,
       resolvedAlign,
+      firstLyricT,
+      lastLyricEndT,
       cues,
       rows,
     };
@@ -1093,6 +1161,7 @@ export function LyricsStudio({
     config.splitBgVocals,
     config.duetAlignment,
     config.showRomanization,
+    config.introOutroSplit,
     config.offsetMs,
   ]);
 
@@ -1145,11 +1214,19 @@ export function LyricsStudio({
             lyricsX,
             lyricsW,
             resolvedAlign,
+            firstLyricT,
+            lastLyricEndT,
             cues,
             rows,
           } = layout;
 
           const tSec = timeRef.current;
+          const { coverSplit, lyricsVis } = introOutroProgress(
+            tSec,
+            firstLyricT,
+            lastLyricEndT,
+            cfg.introOutroSplit && cfg.showCover,
+          );
 
           // 1. Background (Checkerboard for Transparent Alpha OR Exact TesifyV2 3-Orbit Cover Background)
           ctx.save();
@@ -1252,6 +1329,18 @@ export function LyricsStudio({
             );
             const radius = Math.min(16 * scaleFactor, miniCard * 0.22);
 
+            const coverDy = (h * 0.36 - topY) * (1 - coverSplit);
+            const coverSc = 1 + 0.16 * (1 - coverSplit);
+            const headerCx = w * 0.5;
+            const headerCy = topY + miniCard * 0.5;
+
+            ctx.save();
+            if (coverSplit < 0.999) {
+              ctx.translate(headerCx, headerCy + coverDy);
+              ctx.scale(coverSc, coverSc);
+              ctx.translate(-headerCx, -headerCy);
+            }
+
             ctx.save();
             ctx.shadowColor = 'rgba(0,0,0,0.24)';
             ctx.shadowBlur = 28 * scaleFactor;
@@ -1303,6 +1392,7 @@ export function LyricsStudio({
               artistPx * 1.3,
             );
             ctx.restore();
+            ctx.restore();
 
             portraitTopClip = topY + miniCard + 34 * scaleFactor;
 
@@ -1343,6 +1433,19 @@ export function LyricsStudio({
             const totalLeftH = cardPx + 26 * scaleFactor + titlePx * 1.5 + 8 * scaleFactor + artistPx * 1.5;
             const cardX = leftColX + (leftColW - cardPx) * 0.5;
             const cardY = Math.max(40 * scaleFactor, (h - totalLeftH) * 0.5);
+
+            const leftCenterX = leftColX + leftColW * 0.5;
+            const coverDx = (w * 0.5 - leftCenterX) * (1 - coverSplit);
+            const coverSc = 1 + 0.08 * (1 - coverSplit);
+            const pivotX = leftCenterX;
+            const pivotY = cardY + totalLeftH * 0.5;
+
+            ctx.save();
+            if (coverSplit < 0.999) {
+              ctx.translate(pivotX + coverDx, pivotY);
+              ctx.scale(coverSc, coverSc);
+              ctx.translate(-pivotX, -pivotY);
+            }
 
             ctx.save();
             ctx.shadowColor = 'rgba(0,0,0,0.22)';
@@ -1388,10 +1491,18 @@ export function LyricsStudio({
               artistPx * 1.5,
             );
             ctx.restore();
+            ctx.restore();
           }
 
           // 3. Exact TesifyV2 LyricStage!
-          if (rows.length > 0) {
+          if (rows.length > 0 && lyricsVis > 0.004) {
+            const lyricsSlideX = !isPortrait && lyricsVis < 0.999
+              ? (w * 0.5 - (lyricsX + lyricsW * 0.38)) * 0.55 * (1 - lyricsVis)
+              : 0;
+            const lyricsSlideY = isPortrait && lyricsVis < 0.999
+              ? 72 * scaleFactor * (1 - lyricsVis)
+              : 0;
+            const effLyricsX = lyricsX + lyricsSlideX;
             const timeS = tSec - cfg.offsetMs / 1000;
             const active = activeCueAt(cues, timeS);
             const anchorY = isPortrait && cfg.showCover ? h * 0.36 : h * 0.32;
@@ -1449,16 +1560,16 @@ export function LyricsStudio({
                 else rowTranslateY += delta * EASE_DRAWER(dt / transS);
               }
 
-              const screenY = row.offsetTop + rowTranslateY;
+              const screenY = row.offsetTop + rowTranslateY + lyricsSlideY;
               if (screenY > h + 100 || screenY + row.height < -140) continue;
 
               const viewportFade =
-                isPortrait && cfg.showCover
+                (isPortrait && cfg.showCover
                   ? Math.min(
                       Math.max(0, Math.min(1, (screenY - portraitTopClip) / fadeZone)),
                       Math.max(0, Math.min(1, (portraitBottomClip - (screenY + row.height)) / fadeZone)),
                     )
-                  : 1;
+                  : 1) * lyricsVis;
               if (viewportFade <= 0.005) continue;
 
               const op0 = targetOpacity(i, prevActive, row.isCountdown, cfg);
@@ -1477,7 +1588,7 @@ export function LyricsStudio({
               const isActive = i === active;
               const isPast = i < active;
 
-              const ox = lyricsX + lyricsW * row.originRatioX;
+              const ox = effLyricsX + lyricsW * row.originRatioX;
               const oy = screenY + row.height * 0.5;
 
               ctx.save();
@@ -1496,10 +1607,10 @@ export function LyricsStudio({
                 const rw = ctx.measureText(label).width;
                 const lx =
                   resolvedAlign === 'center'
-                    ? lyricsX + (lyricsW - rw) * 0.5
+                    ? effLyricsX + (lyricsW - rw) * 0.5
                     : resolvedAlign === 'right'
-                      ? lyricsX + Math.max(0, lyricsW - rw)
-                      : lyricsX;
+                      ? effLyricsX + Math.max(0, lyricsW - rw)
+                      : effLyricsX;
                 ctx.globalAlpha = rowOpacity * viewportFade;
                 ctx.fillStyle = '#ffffff';
                 ctx.fillText(label, lx, screenY + 13 * scaleFactor + ascent);
@@ -1582,7 +1693,7 @@ export function LyricsStudio({
 
                   ctx.globalAlpha = Math.max(0, Math.min(1, finalAlpha * viewportFade));
                   ctx.fillStyle = '#ffffff';
-                  ctx.fillText(lt.ch, lyricsX + lt.x, screenY + lt.y + curAscent + liftY);
+                  ctx.fillText(lt.ch, effLyricsX + lt.x, screenY + lt.y + curAscent + liftY);
                 }
                 if (curKind !== 'main') ctx.font = fontStr;
               }
@@ -1793,64 +1904,52 @@ export function LyricsStudio({
           <div className="render-card">
             <div className="render-row">
               <div className="render-presets">
-                <button
-                  type="button"
-                  className={`mini-pill ${config.width >= config.height ? 'active' : ''}`}
-                  onClick={() => {
+                <SegmentedControl
+                  options={ASPECT_OPTIONS}
+                  value={config.height > config.width ? 'portrait' : 'landscape'}
+                  onChange={(aspect) => {
                     const shortSide = Math.min(config.width, config.height);
                     const longSide = Math.max(config.width, config.height);
-                    setConfig((p) => ({ ...p, width: longSide, height: shortSide }));
+                    setConfig((p) => ({
+                      ...p,
+                      width: aspect === 'portrait' ? shortSide : longSide,
+                      height: aspect === 'portrait' ? longSide : shortSide,
+                    }));
                   }}
+                  compact
+                  darkIndicator
                   disabled={rendering}
-                >
-                  16:9
-                </button>
-                <button
-                  type="button"
-                  className={`mini-pill ${config.height > config.width ? 'active' : ''}`}
-                  onClick={() => {
-                    const shortSide = Math.min(config.width, config.height);
-                    const longSide = Math.max(config.width, config.height);
-                    setConfig((p) => ({ ...p, width: shortSide, height: longSide }));
+                  ariaLabel="Соотношение сторон"
+                />
+                <SegmentedControl
+                  options={QUALITY_OPTIONS}
+                  value={
+                    QUALITY_TIERS.find((q) => q.shortSide === Math.min(config.width, config.height))?.id ??
+                    '1080p'
+                  }
+                  onChange={(qid) => {
+                    const q = QUALITY_TIERS.find((t) => t.id === qid) ?? QUALITY_TIERS[1];
+                    const portrait = config.height > config.width;
+                    setConfig((p) => ({
+                      ...p,
+                      width: portrait ? q.shortSide : q.longSide,
+                      height: portrait ? q.longSide : q.shortSide,
+                    }));
                   }}
+                  compact
+                  darkIndicator
                   disabled={rendering}
-                >
-                  9:16
-                </button>
-                <span className="preset-sep" />
-                {QUALITY_TIERS.map((q) => {
-                  const curShort = Math.min(config.width, config.height);
-                  const portrait = config.height > config.width;
-                  return (
-                    <button
-                      key={q.id}
-                      type="button"
-                      className={`mini-pill ${curShort === q.shortSide ? 'active' : ''}`}
-                      onClick={() =>
-                        setConfig((p) => ({
-                          ...p,
-                          width: portrait ? q.shortSide : q.longSide,
-                          height: portrait ? q.longSide : q.shortSide,
-                        }))
-                      }
-                      disabled={rendering}
-                    >
-                      {q.label}
-                    </button>
-                  );
-                })}
-                <span className="preset-sep" />
-                {FPS_OPTIONS.map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    className={`mini-pill ${config.fps === f ? 'active' : ''}`}
-                    onClick={() => update('fps', f)}
-                    disabled={rendering}
-                  >
-                    {f} fps
-                  </button>
-                ))}
+                  ariaLabel="Разрешение"
+                />
+                <SegmentedControl
+                  options={FPS_SEG_OPTIONS}
+                  value={config.fps as 30 | 60 | 120}
+                  onChange={(f) => update('fps', f)}
+                  compact
+                  darkIndicator
+                  disabled={rendering}
+                  ariaLabel="Частота кадров"
+                />
               </div>
 
               {rendering ? (
@@ -1915,29 +2014,13 @@ export function LyricsStudio({
 
         <aside className="studio-controls">
           <div className="controls-header">
-            <div className="segmented full">
-              <button
-                type="button"
-                className={tab === 'motion' ? 'active' : ''}
-                onClick={() => setTab('motion')}
-              >
-                Анимация
-              </button>
-              <button
-                type="button"
-                className={tab === 'style' ? 'active' : ''}
-                onClick={() => setTab('style')}
-              >
-                Внешний вид
-              </button>
-              <button
-                type="button"
-                className={tab === 'export' ? 'active' : ''}
-                onClick={() => setTab('export')}
-              >
-                Тайминг
-              </button>
-            </div>
+            <SegmentedControl
+              options={TAB_OPTIONS}
+              value={tab}
+              onChange={setTab}
+              full
+              ariaLabel="Раздел настроек"
+            />
           </div>
 
           <div className="controls-body">
@@ -1947,30 +2030,29 @@ export function LyricsStudio({
                   <div className="control-label">
                     <span>Режим подсветки (TesifyV2)</span>
                   </div>
-                  <div className="segmented full">
-                    <button
-                      type="button"
-                      className={config.animationMode === 'letter' ? 'active' : ''}
-                      onClick={() => update('animationMode', 'letter')}
-                    >
-                      Побуквенно
-                    </button>
-                    <button
-                      type="button"
-                      className={config.animationMode === 'word' ? 'active' : ''}
-                      onClick={() => update('animationMode', 'word')}
-                    >
-                      Пословно
-                    </button>
-                    <button
-                      type="button"
-                      className={config.animationMode === 'line' ? 'active' : ''}
-                      onClick={() => update('animationMode', 'line')}
-                    >
-                      Построчно
-                    </button>
-                  </div>
+                  <SegmentedControl
+                    options={ANIM_MODE_OPTIONS}
+                    value={config.animationMode}
+                    onChange={(v) => update('animationMode', v)}
+                    full
+                    ariaLabel="Режим подсветки"
+                  />
                 </div>
+
+                <label className="toggle-row">
+                  <span>Въезд обложки и текста (интро/аутро)</span>
+                  <input
+                    type="checkbox"
+                    checked={config.introOutroSplit}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      update('introOutroSplit', next);
+                      if (next && !isPlayingRef.current) {
+                        handleSeek(0);
+                      }
+                    }}
+                  />
+                </label>
 
                 <SliderControl
                   label="Переход строк (--ease-drawer)"
@@ -2099,29 +2181,13 @@ export function LyricsStudio({
                   <div className="control-label">
                     <span>Выравнивание</span>
                   </div>
-                  <div className="segmented full">
-                    <button
-                      type="button"
-                      className={config.textAlign === 'auto' ? 'active' : ''}
-                      onClick={() => update('textAlign', 'auto')}
-                    >
-                      Авто
-                    </button>
-                    <button
-                      type="button"
-                      className={config.textAlign === 'left' ? 'active' : ''}
-                      onClick={() => update('textAlign', 'left')}
-                    >
-                      Слева
-                    </button>
-                    <button
-                      type="button"
-                      className={config.textAlign === 'center' ? 'active' : ''}
-                      onClick={() => update('textAlign', 'center')}
-                    >
-                      Центр
-                    </button>
-                  </div>
+                  <SegmentedControl
+                    options={ALIGN_OPTIONS}
+                    value={config.textAlign}
+                    onChange={(v) => update('textAlign', v)}
+                    full
+                    ariaLabel="Выравнивание текста"
+                  />
                 </div>
 
                 <SliderControl
@@ -2253,32 +2319,18 @@ export function LyricsStudio({
               </button>
             </form>
 
-            <div className="segmented full">
-              <button
-                type="button"
-                className={pickerSource === 'youtube_music' ? 'active' : ''}
-                onClick={() => {
-                  setPickerSource('youtube_music');
-                  if (pickerQuery.trim() && !isTrackUrlInput(pickerQuery)) {
-                    runPickerSearch(pickerQuery, 'youtube_music');
-                  }
-                }}
-              >
-                YouTube Music
-              </button>
-              <button
-                type="button"
-                className={pickerSource === 'youtube' ? 'active' : ''}
-                onClick={() => {
-                  setPickerSource('youtube');
-                  if (pickerQuery.trim() && !isTrackUrlInput(pickerQuery)) {
-                    runPickerSearch(pickerQuery, 'youtube');
-                  }
-                }}
-              >
-                YouTube
-              </button>
-            </div>
+            <SegmentedControl
+              options={PICKER_SOURCE_OPTIONS}
+              value={pickerSource}
+              onChange={(src) => {
+                setPickerSource(src);
+                if (pickerQuery.trim() && !isTrackUrlInput(pickerQuery)) {
+                  runPickerSearch(pickerQuery, src);
+                }
+              }}
+              full
+              ariaLabel="Источник аудио"
+            />
 
             {pickerError && <div className="studio-note error">{pickerError}</div>}
 

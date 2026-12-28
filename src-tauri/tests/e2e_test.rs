@@ -55,6 +55,7 @@ async fn test_full_rust_pipeline() {
         duet_alignment: true,
         show_romanization: false,
         transparent_background: false,
+        intro_outro_split: false,
         row_transition_ms: 640.0,
         row_stagger_ms: 45.0,
         max_line_blur_px: 2.5,
