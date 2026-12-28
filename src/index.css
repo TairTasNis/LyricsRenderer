@@ -1324,6 +1324,23 @@ select {
   cursor: pointer;
 }
 
+.font-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.font-row .select-pill {
+  flex: 1;
+  min-width: 0;
+}
+
+.font-add-btn {
+  height: 36px;
+  padding: 0 11px;
+  flex-shrink: 0;
+}
+
 /* Audio Track Picker Modal (opened silently from the YT Music status badge) */
 .audio-modal-backdrop {
   position: fixed;

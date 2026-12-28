@@ -84,6 +84,13 @@ export interface AudioSearchCandidate {
   sourceKind: string;
 }
 
+export interface CustomFontInfo {
+  name: string;
+  fileName: string;
+  filePath: string;
+  fontUrl: string;
+}
+
 export interface ResolvedTrackLink {
   provider: 'spotify' | 'youtube_music' | 'youtube' | string;
   title: string;
@@ -95,7 +102,7 @@ export interface ResolvedTrackLink {
 }
 
 export type LyricsAnimationMode = 'letter' | 'word' | 'line';
-export type LyricsAlign = 'auto' | 'left' | 'center' | 'right';
+export type LyricsAlign = 'left' | 'center' | 'right';
 
 export interface AnimationConfig {
   width: number;
@@ -105,8 +112,13 @@ export interface AnimationConfig {
   fontFamily: string;
   textScale: number;
   coverScale: number;
+  titleScale: number;
+  artistScale: number;
   textAlign: LyricsAlign;
+  metaAlign: LyricsAlign;
   showCover: boolean;
+  showTitle: boolean;
+  showArtist: boolean;
   animatedBackground: boolean;
   splitBgVocals: boolean;
   duetAlignment: boolean;
@@ -142,8 +154,13 @@ export const DEFAULT_ANIMATION_CONFIG: AnimationConfig = {
   fontFamily: 'Manrope',
   textScale: 100,
   coverScale: 100,
-  textAlign: 'auto',
+  titleScale: 100,
+  artistScale: 100,
+  textAlign: 'left',
+  metaAlign: 'left',
   showCover: true,
+  showTitle: true,
+  showArtist: true,
   animatedBackground: true,
   splitBgVocals: true,
   duetAlignment: true,

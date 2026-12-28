@@ -51,6 +51,25 @@ export default function App() {
       });
       setData(payload);
       setSelectedSourceId(payload.bestSourceId);
+
+      // Silently prefetch YouTube Music audio & cover art in background so Studio opens instantly!
+      const best =
+        payload.sources.find((s) => s.id === payload.bestSourceId && s.status === 'found') ??
+        payload.sources.find((s) => s.status === 'found');
+      if (best) {
+        const prefetchTitle = best.matchedTitle || payload.resolved.title;
+        const prefetchArtist = best.matchedArtist || payload.resolved.artist;
+        const prefetchDur = best.matchedDurationSec ?? payload.resolved.durationSec;
+        if (prefetchTitle || prefetchArtist || params.preferredVideoId) {
+          invoke('load_yt_audio', {
+            title: prefetchTitle,
+            artist: prefetchArtist,
+            durationSec: prefetchDur ?? null,
+            preferredVideoId: params.preferredVideoId ?? null,
+            preferredCoverUrl: params.preferredCoverUrl ?? null,
+          }).catch(() => {});
+        }
+      }
     } catch (err) {
       setData(null);
       setSelectedSourceId(null);

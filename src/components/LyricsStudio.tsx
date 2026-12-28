@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { save } from '@tauri-apps/plugin-dialog';
+import { open, save } from '@tauri-apps/plugin-dialog';
 import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener';
 import {
   ArrowLeft,
@@ -12,10 +12,12 @@ import {
   Music2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Square,
+  Trash2,
   Volume2,
   VolumeX,
   X,
@@ -25,6 +27,7 @@ import {
   type AnimationConfig,
   type AudioSearchCandidate,
   type AudioTrackInfo,
+  type CustomFontInfo,
   type LyricLine,
   type LyricsAlign,
   type LyricsAnimationMode,
@@ -444,6 +447,27 @@ function drawRoundedRectPath(ctx: CanvasRenderingContext2D, x: number, y: number
   ctx.closePath();
 }
 
+function wrapStaticLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxW: number,
+): Array<{ line: string; width: number }> {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  const lines: Array<{ line: string; width: number }> = [];
+  let cur = '';
+  for (const w of words) {
+    const test = cur ? `${cur} ${w}` : w;
+    if (cur && ctx.measureText(test).width > maxW) {
+      lines.push({ line: cur, width: ctx.measureText(cur).width });
+      cur = w;
+    } else {
+      cur = test;
+    }
+  }
+  if (cur) lines.push({ line: cur, width: ctx.measureText(cur).width });
+  return lines.slice(0, 3);
+}
+
 function drawWrappedStaticText(
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -451,23 +475,18 @@ function drawWrappedStaticText(
   y: number,
   maxW: number,
   lineHeight: number,
+  align: LyricsAlign = 'left',
 ): number {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  const lines: string[] = [];
-  let cur = '';
-  for (const w of words) {
-    const test = cur ? `${cur} ${w}` : w;
-    if (cur && ctx.measureText(test).width > maxW) {
-      lines.push(cur);
-      cur = w;
-    } else {
-      cur = test;
-    }
-  }
-  if (cur) lines.push(cur);
+  const lines = wrapStaticLines(ctx, text, maxW);
   let cy = y;
-  for (const l of lines.slice(0, 3)) {
-    ctx.fillText(l, x, cy);
+  for (const item of lines) {
+    const xOff =
+      align === 'center'
+        ? Math.max(0, (maxW - item.width) * 0.5)
+        : align === 'right'
+          ? Math.max(0, maxW - item.width)
+          : 0;
+    ctx.fillText(item.line, x + xOff, cy);
     cy += lineHeight;
   }
   return cy;
@@ -503,9 +522,9 @@ const ANIM_MODE_OPTIONS: ReadonlyArray<{ value: LyricsAnimationMode; label: stri
 ];
 
 const ALIGN_OPTIONS: ReadonlyArray<{ value: LyricsAlign; label: string }> = [
-  { value: 'auto', label: 'Авто' },
   { value: 'left', label: 'Слева' },
   { value: 'center', label: 'Центр' },
+  { value: 'right', label: 'Справа' },
 ];
 
 const PICKER_SOURCE_OPTIONS = [
@@ -566,6 +585,11 @@ export function LyricsStudio({
   const [audioLoading, setAudioLoading] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Persistent custom fonts imported by the user (.ttf / .otf saved in app data dir)
+  const [customFonts, setCustomFonts] = useState<CustomFontInfo[]>([]);
+  const [fontRev, setFontRev] = useState(0);
+  const [fontError, setFontError] = useState<string | null>(null);
 
   // Manual audio track picker (opened silently by clicking the YT Music status badge)
   const [audioOverride, setAudioOverride] = useState<{
@@ -829,6 +853,66 @@ export function LyricsStudio({
     }
   }, [muted, volume]);
 
+  // Load persisted custom fonts on mount & register them as FontFace for instant Canvas rendering!
+  const registerFontFace = async (f: CustomFontInfo) => {
+    try {
+      const face = new FontFace(f.name, `url("${f.fontUrl}")`);
+      const loaded = await face.load();
+      document.fonts.add(loaded);
+      setFontRev((r) => r + 1);
+    } catch {
+      // fallback if already loaded
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    invoke<CustomFontInfo[]>('list_custom_fonts')
+      .then(async (list) => {
+        if (!active) return;
+        setCustomFonts(list);
+        await Promise.all(list.map(registerFontFace));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleAddCustomFont = async () => {
+    setFontError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: 'Шрифты (TTF / OTF)', extensions: ['ttf', 'otf'] }],
+      });
+      if (!selected || typeof selected !== 'string') return;
+      const imported = await invoke<CustomFontInfo>('import_custom_font', {
+        sourcePath: selected,
+      });
+      await registerFontFace(imported);
+      setCustomFonts((prev) => {
+        const filtered = prev.filter((f) => f.fileName !== imported.fileName);
+        return [...filtered, imported].sort((a, b) => a.name.localeCompare(b.name));
+      });
+      update('fontFamily', imported.name);
+    } catch (err) {
+      setFontError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteCustomFont = async (font: CustomFontInfo) => {
+    try {
+      await invoke('delete_custom_font', { fileName: font.fileName });
+      setCustomFonts((prev) => prev.filter((f) => f.fileName !== font.fileName));
+      if (config.fontFamily === font.name) {
+        update('fontFamily', 'Manrope');
+      }
+    } catch (err) {
+      setFontError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   // Precompute TesifyV2 1:1 layout ONLY when typography/geometry changes
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -845,36 +929,37 @@ export function LyricsStudio({
     }
 
     const scaleFactor = Math.min(previewW, previewH) / 1080;
+    const hasMeta = config.showCover || config.showTitle || config.showArtist;
+    const resolvedAlign: 'left' | 'center' | 'right' = config.textAlign;
     let leftColX = 0;
     let leftColW = 0;
     let lyricsX = 0;
-    let lyricsW = previewW * 0.84;
-    let resolvedAlign: 'left' | 'center' | 'right' = 'center';
+    let lyricsW = previewW * 0.86;
 
     if (isPortrait) {
       const padX = 68 * scaleFactor;
       lyricsX = padX;
       lyricsW = previewW - padX * 2;
-      resolvedAlign = config.textAlign === 'auto' ? 'left' : config.textAlign;
-    } else if (config.showCover) {
+    } else if (hasMeta) {
       const padX = Math.max(30 * scaleFactor, Math.min(88 * scaleFactor, previewW * 0.05));
-      const gap = Math.max(30 * scaleFactor, Math.min(100 * scaleFactor, previewW * 0.06));
+      const gap = Math.max(28 * scaleFactor, Math.min(96 * scaleFactor, previewW * 0.055));
       const inner = previewW - padX * 2 - gap;
+      const leftWeight = config.showCover
+        ? Math.min(1.05, 0.87 + (Math.max(0, config.coverScale - 100) / 100) * 0.18)
+        : 0.76;
       leftColX = padX;
-      leftColW = inner * (0.87 / 2);
-      lyricsW = inner * (1.13 / 2);
+      leftColW = inner * (leftWeight / 2);
+      lyricsW = inner - leftColW;
       lyricsX = padX + leftColW + gap;
-      resolvedAlign = config.textAlign === 'auto' ? 'left' : config.textAlign;
     } else {
-      lyricsW = Math.min(780 * scaleFactor, previewW * 0.84);
+      lyricsW = Math.min(980 * scaleFactor, previewW * 0.86);
       lyricsX = (previewW - lyricsW) * 0.5;
-      resolvedAlign = config.textAlign === 'auto' ? 'center' : config.textAlign;
     }
 
     const basePx = isPortrait
       ? 46 * scaleFactor
       : Math.max(23 * scaleFactor, Math.min(44 * scaleFactor, previewW * 0.028));
-    const pxSize = Math.max(12, basePx * (config.textScale / 100));
+    const pxSize = Math.max(10, basePx * (config.textScale / 100));
     const fontStr = `800 ${pxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
 
     const bgPxSize = Math.max(9, pxSize * 0.68);
@@ -890,7 +975,7 @@ export function LyricsStudio({
       config.splitBgVocals,
       config.duetAlignment,
       config.showRomanization,
-      config.introOutroSplit && config.showCover,
+      config.introOutroSplit && hasMeta,
     );
     const firstLyricCue = cues.find((c) => !c.isCountdown);
     const lastLyricCue = [...cues].reverse().find((c) => !c.isCountdown);
@@ -1157,13 +1242,17 @@ export function LyricsStudio({
     config.height,
     config.fontFamily,
     config.textScale,
+    config.coverScale,
     config.textAlign,
     config.showCover,
+    config.showTitle,
+    config.showArtist,
     config.splitBgVocals,
     config.duetAlignment,
     config.showRomanization,
     config.introOutroSplit,
     config.offsetMs,
+    fontRev,
   ]);
 
   // 1:1 TesifyV2 60/120fps Canvas preview loop
@@ -1222,11 +1311,12 @@ export function LyricsStudio({
           } = layout;
 
           const tSec = timeRef.current;
+          const hasMeta = cfg.showCover || cfg.showTitle || cfg.showArtist;
           const { coverSplit, lyricsVis } = introOutroProgress(
             tSec,
             firstLyricT,
             lastLyricEndT,
-            cfg.introOutroSplit && cfg.showCover,
+            cfg.introOutroSplit && hasMeta,
           );
 
           // 1. Background (Checkerboard for Transparent Alpha OR Exact TesifyV2 3-Orbit Cover Background)
@@ -1321,19 +1411,35 @@ export function LyricsStudio({
 
           // 2. Cover Art + Title + Artist (Landscape left column OR Portrait 9:16 top header + bottom bar!)
           let portraitTopClip = 0;
-          if (cfg.showCover && isPortrait) {
+          const metaFontStack = `"${cfg.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
+          if (hasMeta && isPortrait) {
             const padX = 68 * scaleFactor;
             const topY = 88 * scaleFactor;
-            const miniCard = Math.max(
-              56 * scaleFactor,
-              Math.min(180 * scaleFactor, 112 * (cfg.coverScale / 100) * scaleFactor),
-            );
+            const miniCard = cfg.showCover
+              ? Math.max(44 * scaleFactor, Math.min(240 * scaleFactor, 112 * (cfg.coverScale / 100) * scaleFactor))
+              : 0;
             const radius = Math.min(16 * scaleFactor, miniCard * 0.22);
+
+            const textGap = cfg.showCover && miniCard > 0 ? 24 * scaleFactor : 0;
+            const textX = padX + miniCard + textGap;
+            const textMaxW = Math.max(100 * scaleFactor, w - padX - textX);
+            const titlePx = Math.max(10, 30 * (cfg.titleScale / 100) * scaleFactor);
+            const artistPx = Math.max(8, 21 * (cfg.artistScale / 100) * scaleFactor);
+            const titleText = cfg.showTitle ? (titleRef.current || '').trim() : '';
+            const artistText = cfg.showArtist ? (artistRef.current || '').trim() : '';
+
+            ctx.font = `800 ${titlePx}px ${metaFontStack}`;
+            const titleH = titleText ? wrapStaticLines(ctx, titleText, textMaxW).length * titlePx * 1.24 : 0;
+            ctx.font = `500 ${artistPx}px ${metaFontStack}`;
+            const artistH = artistText ? wrapStaticLines(ctx, artistText, textMaxW).length * artistPx * 1.3 : 0;
+            const taGap = titleH > 0 && artistH > 0 ? 4 * scaleFactor : 0;
+            const blockH = titleH + taGap + artistH;
+            const headerH = Math.max(miniCard, blockH);
 
             const coverDy = (h * 0.36 - topY) * (1 - coverSplit);
             const coverSc = 1 + 0.16 * (1 - coverSplit);
             const headerCx = w * 0.5;
-            const headerCy = topY + miniCard * 0.5;
+            const headerCy = topY + headerH * 0.5;
 
             ctx.save();
             if (coverSplit < 0.999) {
@@ -1342,60 +1448,47 @@ export function LyricsStudio({
               ctx.translate(-headerCx, -headerCy);
             }
 
-            ctx.save();
-            ctx.shadowColor = 'rgba(0,0,0,0.24)';
-            ctx.shadowBlur = 28 * scaleFactor;
-            ctx.shadowOffsetY = 10 * scaleFactor;
-            drawRoundedRectPath(ctx, padX, topY, miniCard, miniCard, radius);
-            ctx.fillStyle = 'rgba(255,255,255,0.08)';
-            ctx.fill();
-            ctx.restore();
-
-            const covImg = coverImgRef.current;
-            if (covImg) {
+            if (cfg.showCover && miniCard > 0) {
               ctx.save();
+              ctx.shadowColor = 'rgba(0,0,0,0.24)';
+              ctx.shadowBlur = 28 * scaleFactor;
+              ctx.shadowOffsetY = 10 * scaleFactor;
               drawRoundedRectPath(ctx, padX, topY, miniCard, miniCard, radius);
-              ctx.clip();
-              const side = Math.min(covImg.width, covImg.height);
-              const sx = (covImg.width - side) / 2;
-              const sy = (covImg.height - side) / 2;
-              ctx.drawImage(covImg, sx, sy, side, side, padX, topY, miniCard, miniCard);
+              ctx.fillStyle = 'rgba(255,255,255,0.08)';
+              ctx.fill();
               ctx.restore();
+
+              const covImg = coverImgRef.current;
+              if (covImg) {
+                ctx.save();
+                drawRoundedRectPath(ctx, padX, topY, miniCard, miniCard, radius);
+                ctx.clip();
+                const side = Math.min(covImg.width, covImg.height);
+                const sx = (covImg.width - side) / 2;
+                const sy = (covImg.height - side) / 2;
+                ctx.drawImage(covImg, sx, sy, side, side, padX, topY, miniCard, miniCard);
+                ctx.restore();
+              }
             }
 
-            const textX = padX + miniCard + 24 * scaleFactor;
-            const textMaxW = Math.max(100 * scaleFactor, w - padX - textX);
-            const titlePx = Math.max(10, 30 * scaleFactor);
-            const artistPx = Math.max(8, 21 * scaleFactor);
-            const blockH = titlePx * 1.25 + 6 * scaleFactor + artistPx * 1.3;
-            const titleY = topY + Math.max(0, (miniCard - blockH) * 0.5);
-
+            let curTextY = topY + Math.max(0, (headerH - blockH) * 0.5);
             ctx.save();
             ctx.textBaseline = 'top';
-            ctx.fillStyle = '#f8f9f7';
-            ctx.font = `800 ${titlePx}px "Manrope", "Segoe UI", sans-serif`;
-            const afterT = drawWrappedStaticText(
-              ctx,
-              titleRef.current || 'Track',
-              textX,
-              titleY,
-              textMaxW,
-              titlePx * 1.25,
-            );
-            ctx.fillStyle = 'rgba(255,255,255,0.68)';
-            ctx.font = `500 ${artistPx}px "Manrope", "Segoe UI", sans-serif`;
-            drawWrappedStaticText(
-              ctx,
-              artistRef.current || '',
-              textX,
-              afterT + 4 * scaleFactor,
-              textMaxW,
-              artistPx * 1.3,
-            );
+            if (titleText) {
+              ctx.fillStyle = '#f8f9f7';
+              ctx.font = `800 ${titlePx}px ${metaFontStack}`;
+              curTextY = drawWrappedStaticText(ctx, titleText, textX, curTextY, textMaxW, titlePx * 1.24, cfg.metaAlign);
+              curTextY += taGap;
+            }
+            if (artistText) {
+              ctx.fillStyle = 'rgba(255,255,255,0.68)';
+              ctx.font = `500 ${artistPx}px ${metaFontStack}`;
+              drawWrappedStaticText(ctx, artistText, textX, curTextY, textMaxW, artistPx * 1.3, cfg.metaAlign);
+            }
             ctx.restore();
             ctx.restore();
 
-            portraitTopClip = topY + miniCard + 34 * scaleFactor;
+            portraitTopClip = topY + headerH + 34 * scaleFactor;
 
             // Portrait bottom Apple Music progress bar
             const barW = w - padX * 2;
@@ -1414,7 +1507,7 @@ export function LyricsStudio({
               ctx.fill();
             }
             const clockPx = Math.max(9, 20 * scaleFactor);
-            ctx.font = `500 ${clockPx}px "Manrope", "Segoe UI", sans-serif`;
+            ctx.font = `500 ${clockPx}px ${metaFontStack}`;
             ctx.fillStyle = 'rgba(255,255,255,0.56)';
             ctx.textBaseline = 'top';
             const leftLbl = formatClock(tSec);
@@ -1423,23 +1516,39 @@ export function LyricsStudio({
             const rw = ctx.measureText(rightLbl).width;
             ctx.fillText(rightLbl, w - padX - rw, barY + barH + 12 * scaleFactor);
             ctx.restore();
-          } else if (cfg.showCover && !isPortrait) {
-            const maxCoverH = Math.max(72 * scaleFactor, h - 285 * scaleFactor);
-            const cardPx = Math.max(
-              72 * scaleFactor,
-              Math.min(leftColW, maxCoverH, 390 * (cfg.coverScale / 100) * scaleFactor),
-            );
-            const titlePx = Math.max(10, 28 * scaleFactor);
-            const artistPx = Math.max(8, 17 * scaleFactor);
-            const totalLeftH = cardPx + 26 * scaleFactor + titlePx * 1.5 + 8 * scaleFactor + artistPx * 1.5;
+          } else if (hasMeta && !isPortrait) {
+            const maxCoverH = Math.max(72 * scaleFactor, h - 140 * scaleFactor);
+            const cardPx = cfg.showCover
+              ? Math.max(
+                  64 * scaleFactor,
+                  Math.min(leftColW, maxCoverH, 390 * (cfg.coverScale / 100) * scaleFactor),
+                )
+              : 0;
+            const metaW = cfg.showCover
+              ? Math.min(leftColW, Math.max(240 * scaleFactor, cardPx))
+              : leftColW;
+            const titlePx = Math.max(10, 28 * (cfg.titleScale / 100) * scaleFactor);
+            const artistPx = Math.max(8, 17 * (cfg.artistScale / 100) * scaleFactor);
+            const titleText = cfg.showTitle ? (titleRef.current || '').trim() : '';
+            const artistText = cfg.showArtist ? (artistRef.current || '').trim() : '';
+
+            ctx.font = `800 ${titlePx}px ${metaFontStack}`;
+            const titleH = titleText ? wrapStaticLines(ctx, titleText, metaW).length * titlePx * 1.32 : 0;
+            ctx.font = `500 ${artistPx}px ${metaFontStack}`;
+            const artistH = artistText ? wrapStaticLines(ctx, artistText, metaW).length * artistPx * 1.45 : 0;
+            const covGap = cfg.showCover && (titleH > 0 || artistH > 0) ? 26 * scaleFactor : 0;
+            const taGap = titleH > 0 && artistH > 0 ? 8 * scaleFactor : 0;
+            const totalLeftH = cardPx + covGap + titleH + taGap + artistH;
+
             const cardX = leftColX + (leftColW - cardPx) * 0.5;
-            const cardY = Math.max(40 * scaleFactor, (h - totalLeftH) * 0.5);
+            const metaX = leftColX + (leftColW - metaW) * 0.5;
+            const topY = Math.max(36 * scaleFactor, (h - totalLeftH) * 0.5);
 
             const leftCenterX = leftColX + leftColW * 0.5;
             const coverDx = (w * 0.5 - leftCenterX) * (1 - coverSplit);
             const coverSc = 1 + 0.08 * (1 - coverSplit);
             const pivotX = leftCenterX;
-            const pivotY = cardY + totalLeftH * 0.5;
+            const pivotY = topY + totalLeftH * 0.5;
 
             ctx.save();
             if (coverSplit < 0.999) {
@@ -1448,49 +1557,44 @@ export function LyricsStudio({
               ctx.translate(-pivotX, -pivotY);
             }
 
-            ctx.save();
-            ctx.shadowColor = 'rgba(0,0,0,0.22)';
-            ctx.shadowBlur = 55 * scaleFactor;
-            ctx.shadowOffsetY = 18 * scaleFactor;
-            drawRoundedRectPath(ctx, cardX, cardY, cardPx, cardPx, 12 * scaleFactor);
-            ctx.fillStyle = 'rgba(255,255,255,0.08)';
-            ctx.fill();
-            ctx.restore();
-
-            const covImg = coverImgRef.current;
-            if (covImg) {
+            if (cfg.showCover && cardPx > 0) {
+              const radius = Math.min(12 * scaleFactor, cardPx * 0.18);
               ctx.save();
-              drawRoundedRectPath(ctx, cardX, cardY, cardPx, cardPx, 12 * scaleFactor);
-              ctx.clip();
-              const side = Math.min(covImg.width, covImg.height);
-              const sx = (covImg.width - side) / 2;
-              const sy = (covImg.height - side) / 2;
-              ctx.drawImage(covImg, sx, sy, side, side, cardX, cardY, cardPx, cardPx);
+              ctx.shadowColor = 'rgba(0,0,0,0.22)';
+              ctx.shadowBlur = 55 * scaleFactor;
+              ctx.shadowOffsetY = 18 * scaleFactor;
+              drawRoundedRectPath(ctx, cardX, topY, cardPx, cardPx, radius);
+              ctx.fillStyle = 'rgba(255,255,255,0.08)';
+              ctx.fill();
               ctx.restore();
+
+              const covImg = coverImgRef.current;
+              if (covImg) {
+                ctx.save();
+                drawRoundedRectPath(ctx, cardX, topY, cardPx, cardPx, radius);
+                ctx.clip();
+                const side = Math.min(covImg.width, covImg.height);
+                const sx = (covImg.width - side) / 2;
+                const sy = (covImg.height - side) / 2;
+                ctx.drawImage(covImg, sx, sy, side, side, cardX, topY, cardPx, cardPx);
+                ctx.restore();
+              }
             }
 
+            let curY = topY + cardPx + covGap;
             ctx.save();
             ctx.textBaseline = 'top';
-            ctx.fillStyle = '#f8f9f7';
-            ctx.font = `800 ${titlePx}px "Manrope", "Segoe UI", sans-serif`;
-            const afterTitle = drawWrappedStaticText(
-              ctx,
-              titleRef.current || 'Track',
-              cardX,
-              cardY + cardPx + 26 * scaleFactor,
-              cardPx,
-              titlePx * 1.35,
-            );
-            ctx.fillStyle = 'rgba(255,255,255,0.63)';
-            ctx.font = `500 ${artistPx}px "Manrope", "Segoe UI", sans-serif`;
-            drawWrappedStaticText(
-              ctx,
-              artistRef.current || '',
-              cardX,
-              afterTitle + 8 * scaleFactor,
-              cardPx,
-              artistPx * 1.5,
-            );
+            if (titleText) {
+              ctx.fillStyle = '#f8f9f7';
+              ctx.font = `800 ${titlePx}px ${metaFontStack}`;
+              curY = drawWrappedStaticText(ctx, titleText, metaX, curY, metaW, titlePx * 1.32, cfg.metaAlign);
+              curY += taGap;
+            }
+            if (artistText) {
+              ctx.fillStyle = 'rgba(255,255,255,0.63)';
+              ctx.font = `500 ${artistPx}px ${metaFontStack}`;
+              drawWrappedStaticText(ctx, artistText, metaX, curY, metaW, artistPx * 1.45, cfg.metaAlign);
+            }
             ctx.restore();
             ctx.restore();
           }
@@ -1506,7 +1610,9 @@ export function LyricsStudio({
             const effLyricsX = lyricsX + lyricsSlideX;
             const timeS = tSec - cfg.offsetMs / 1000;
             const active = activeCueAt(cues, timeS);
-            const anchorY = isPortrait && cfg.showCover ? h * 0.36 : h * 0.32;
+            const anchorY = isPortrait && hasMeta
+              ? Math.max(h * 0.36, portraitTopClip + 90 * scaleFactor)
+              : h * 0.32;
             const transS = Math.max(0.12, cfg.rowTransitionMs / 1000);
             const staggerMs = Math.max(0, cfg.rowStaggerMs);
             const mode = cfg.animationMode;
@@ -1565,7 +1671,7 @@ export function LyricsStudio({
               if (screenY > h + 100 || screenY + row.height < -140) continue;
 
               const viewportFade =
-                (isPortrait && cfg.showCover
+                (isPortrait && hasMeta
                   ? Math.min(
                       Math.max(0, Math.min(1, (screenY - portraitTopClip) / fadeZone)),
                       Math.max(0, Math.min(1, (portraitBottomClip - (screenY + row.height)) / fadeZone)),
@@ -2127,11 +2233,29 @@ export function LyricsStudio({
             {tab === 'style' && (
               <>
                 <label className="toggle-row">
-                  <span>Обложка и название слева</span>
+                  <span>Показывать обложку</span>
                   <input
                     type="checkbox"
                     checked={config.showCover}
                     onChange={(e) => update('showCover', e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Показывать название песни</span>
+                  <input
+                    type="checkbox"
+                    checked={config.showTitle}
+                    onChange={(e) => update('showTitle', e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Показывать автора</span>
+                  <input
+                    type="checkbox"
+                    checked={config.showArtist}
+                    onChange={(e) => update('showArtist', e.target.checked)}
                   />
                 </label>
 
@@ -2185,23 +2309,60 @@ export function LyricsStudio({
                   <div className="control-label">
                     <span>Шрифт</span>
                   </div>
-                  <select
-                    className="select-pill"
-                    value={config.fontFamily}
-                    onChange={(e) => update('fontFamily', e.target.value)}
-                  >
-                    <option value="Manrope">Manrope (TesifyV2)</option>
-                    <option value="Segoe UI">Segoe UI</option>
-                    <option value="Arial">Arial</option>
-                    <option value="Calibri">Calibri</option>
-                    <option value="Verdana">Verdana</option>
-                    <option value="Georgia">Georgia</option>
-                  </select>
+                  <div className="font-row">
+                    <select
+                      className="select-pill"
+                      value={config.fontFamily}
+                      onChange={(e) => update('fontFamily', e.target.value)}
+                    >
+                      {customFonts.length > 0 && (
+                        <optgroup label="Мои шрифты">
+                          {customFonts.map((f) => (
+                            <option key={f.fileName} value={f.name}>
+                              {f.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="Встроенные">
+                        <option value="Manrope">Manrope (TesifyV2)</option>
+                        <option value="Segoe UI">Segoe UI</option>
+                        <option value="Arial">Arial</option>
+                        <option value="Calibri">Calibri</option>
+                        <option value="Verdana">Verdana</option>
+                        <option value="Georgia">Georgia</option>
+                      </optgroup>
+                    </select>
+                    <button
+                      type="button"
+                      className="pill-btn font-add-btn"
+                      onClick={handleAddCustomFont}
+                      title="Добавить шрифт (.ttf / .otf)"
+                    >
+                      <Plus size={14} />
+                      <span>Шрифт</span>
+                    </button>
+                    {(() => {
+                      const activeCustom = customFonts.find((f) => f.name === config.fontFamily);
+                      return activeCustom ? (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => handleDeleteCustomFont(activeCustom)}
+                          title="Удалить сохранённый шрифт"
+                          aria-label="Удалить шрифт"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      ) : null;
+                    })()}
+                  </div>
+                  {fontError && <div className="studio-note error">{fontError}</div>}
                 </div>
 
                 <div className="control-field">
                   <div className="control-label">
-                    <span>Выравнивание</span>
+                    <span>Выравнивание текста</span>
                   </div>
                   <SegmentedControl
                     options={ALIGN_OPTIONS}
@@ -2212,24 +2373,63 @@ export function LyricsStudio({
                   />
                 </div>
 
+                {(config.showTitle || config.showArtist) && (
+                  <div className="control-field">
+                    <div className="control-label">
+                      <span>Выравнивание названия и автора</span>
+                    </div>
+                    <SegmentedControl
+                      options={ALIGN_OPTIONS}
+                      value={config.metaAlign}
+                      onChange={(v) => update('metaAlign', v)}
+                      full
+                      ariaLabel="Выравнивание названия и автора"
+                    />
+                  </div>
+                )}
+
                 <SliderControl
-                  label="Размер текста"
+                  label="Размер текста песни"
                   value={config.textScale}
-                  min={70}
-                  max={150}
+                  min={50}
+                  max={240}
                   step={5}
                   display={`${config.textScale}%`}
                   onChange={(v) => update('textScale', v)}
                 />
-                <SliderControl
-                  label="Размер обложки"
-                  value={config.coverScale}
-                  min={60}
-                  max={125}
-                  step={5}
-                  display={`${config.coverScale}%`}
-                  onChange={(v) => update('coverScale', v)}
-                />
+                {config.showCover && (
+                  <SliderControl
+                    label="Размер обложки"
+                    value={config.coverScale}
+                    min={40}
+                    max={200}
+                    step={5}
+                    display={`${config.coverScale}%`}
+                    onChange={(v) => update('coverScale', v)}
+                  />
+                )}
+                {config.showTitle && (
+                  <SliderControl
+                    label="Размер названия песни"
+                    value={config.titleScale}
+                    min={50}
+                    max={220}
+                    step={5}
+                    display={`${config.titleScale}%`}
+                    onChange={(v) => update('titleScale', v)}
+                  />
+                )}
+                {config.showArtist && (
+                  <SliderControl
+                    label="Размер автора"
+                    value={config.artistScale}
+                    min={50}
+                    max={220}
+                    step={5}
+                    display={`${config.artistScale}%`}
+                    onChange={(v) => update('artistScale', v)}
+                  />
+                )}
               </>
             )}
 

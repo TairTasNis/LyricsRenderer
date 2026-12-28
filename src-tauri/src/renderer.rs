@@ -25,7 +25,7 @@ static MANROPE_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Manrope-Medium.tt
 fn default_true() -> bool { true }
 fn default_mode() -> String { "letter".to_string() }
 fn default_font() -> String { "Manrope".to_string() }
-fn default_align() -> String { "auto".to_string() }
+fn default_align() -> String { "left".to_string() }
 fn default_100() -> f32 { 100.0 }
 fn default_45() -> f32 { 45.0 }
 fn default_640() -> f32 { 640.0 }
@@ -48,10 +48,20 @@ pub struct AnimationConfig {
     pub text_scale: f32,
     #[serde(default = "default_100")]
     pub cover_scale: f32,
+    #[serde(default = "default_100")]
+    pub title_scale: f32,
+    #[serde(default = "default_100")]
+    pub artist_scale: f32,
     #[serde(default = "default_align")]
-    pub text_align: String, // "auto" | "left" | "center" | "right"
+    pub text_align: String, // "left" | "center" | "right"
+    #[serde(default = "default_align")]
+    pub meta_align: String, // "left" | "center" | "right"
     #[serde(default = "default_true")]
     pub show_cover: bool,
+    #[serde(default = "default_true")]
+    pub show_title: bool,
+    #[serde(default = "default_true")]
+    pub show_artist: bool,
     #[serde(default = "default_true")]
     pub animated_background: bool,
     #[serde(default = "default_true")]
@@ -625,6 +635,14 @@ struct LayoutRow {
 fn load_fonts(family: &str) -> (FontArc, FontArc) {
     let manrope_bold = FontArc::try_from_slice(MANROPE_EXTRABOLD).expect("embedded Manrope ExtraBold");
     let manrope_med = FontArc::try_from_slice(MANROPE_MEDIUM).expect("embedded Manrope Medium");
+
+    if let Some(custom_path) = crate::fonts::find_custom_font_path(family) {
+        if let Ok(bytes) = std::fs::read(&custom_path) {
+            if let Ok(f) = FontArc::try_from_vec(bytes) {
+                return (f.clone(), f);
+            }
+        }
+    }
 
     let custom_paths: Vec<&str> = match family.to_lowercase().as_str() {
         "manrope" => return (manrope_bold, manrope_med),
@@ -1565,6 +1583,7 @@ fn blend_rgba_over_rgba(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
     dst[3] = ((sa + (dst[3] as f32 / 255.0) * inv) * 255.0).min(255.0) as u8;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_static_text_into_rgba(
     buf: &mut [u8],
     bw: usize,
@@ -1576,6 +1595,7 @@ fn draw_static_text_into_rgba(
     x0: i32,
     y0: i32,
     max_w: f32,
+    align: &str,
     rgb: [u8; 3],
     opacity: f32,
 ) -> i32 {
@@ -1588,13 +1608,13 @@ fn draw_static_text_into_rgba(
     let lh = px_size * line_height_mult;
     let space_adv = scaled.h_advance(font.glyph_id(' '));
 
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines: Vec<(String, f32)> = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0.0f32;
     for word in text.split_whitespace() {
         let ww: f32 = word.chars().map(|c| scaled.h_advance(font.glyph_id(c))).sum();
         if !cur.is_empty() && cur_w + space_adv + ww > max_w {
-            lines.push(std::mem::take(&mut cur));
+            lines.push((std::mem::take(&mut cur), cur_w));
             cur_w = 0.0;
         }
         if !cur.is_empty() {
@@ -1605,12 +1625,17 @@ fn draw_static_text_into_rgba(
         cur_w += ww;
     }
     if !cur.is_empty() {
-        lines.push(cur);
+        lines.push((cur, cur_w));
     }
 
     let mut cy = y0 as f32;
-    for line in lines.iter().take(3) {
-        let mut cx = x0 as f32;
+    for (line, lw) in lines.iter().take(3) {
+        let x_off = match align {
+            "center" => ((max_w - *lw) * 0.5).max(0.0),
+            "right" => (max_w - *lw).max(0.0),
+            _ => 0.0,
+        };
+        let mut cx = x0 as f32 + x_off;
         for ch in line.chars() {
             if ch != ' ' {
                 if let Some(g) = cache_glyph_for(font, px_size, ch) {
@@ -1644,6 +1669,40 @@ fn draw_static_text_into_rgba(
     cy.round() as i32
 }
 
+fn measure_wrapped_text_height(
+    font: &FontArc,
+    text: &str,
+    px_size: f32,
+    line_height_mult: f32,
+    max_w: f32,
+) -> f32 {
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+    let scaled = font.as_scaled(css_px_scale(font, px_size));
+    let space_adv = scaled.h_advance(font.glyph_id(' '));
+    let mut lines = 0usize;
+    let mut cur_w = 0.0f32;
+    let mut has_cur = false;
+    for word in text.split_whitespace() {
+        let ww: f32 = word.chars().map(|c| scaled.h_advance(font.glyph_id(c))).sum();
+        if has_cur && cur_w + space_adv + ww > max_w {
+            lines += 1;
+            cur_w = 0.0;
+            has_cur = false;
+        }
+        if has_cur {
+            cur_w += space_adv;
+        }
+        cur_w += ww;
+        has_cur = true;
+    }
+    if has_cur {
+        lines += 1;
+    }
+    lines.min(3) as f32 * (px_size * line_height_mult)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bake_left_column_overlay(
     fw: usize,
@@ -1655,88 +1714,121 @@ fn bake_left_column_overlay(
     med_font: &FontArc,
     title: &str,
     artist: &str,
+    show_cover: bool,
+    show_title: bool,
+    show_artist: bool,
+    title_scale: f32,
+    artist_scale: f32,
+    meta_align: &str,
     scale_factor: f32,
 ) -> StaticOverlay {
-    let card_size = cover.map(|c| c.card_size).unwrap_or((390.0 * scale_factor) as usize);
-    let title_px = (28.0 * scale_factor).max(10.0);
-    let artist_px = (17.0 * scale_factor).max(8.0);
-    let total_left_h = card_size as f32 + 26.0 * scale_factor + title_px * 1.5 + 8.0 * scale_factor + artist_px * 1.5;
+    let card_size = if show_cover {
+        cover.map(|c| c.card_size).unwrap_or((390.0 * scale_factor) as usize)
+    } else {
+        0
+    };
+    let meta_w = if show_cover {
+        (card_size as f32).max(240.0 * scale_factor).min(left_col_w)
+    } else {
+        left_col_w
+    };
+    let title_px = (28.0 * (title_scale / 100.0) * scale_factor).max(10.0);
+    let artist_px = (17.0 * (artist_scale / 100.0) * scale_factor).max(8.0);
+
+    let title_str = if show_title { title.trim() } else { "" };
+    let artist_str = if show_artist { artist.trim() } else { "" };
+    let title_h = measure_wrapped_text_height(bold_font, title_str, title_px, 1.32, meta_w);
+    let artist_h = measure_wrapped_text_height(med_font, artist_str, artist_px, 1.45, meta_w);
+    let cov_gap = if show_cover && (title_h > 0.0 || artist_h > 0.0) { 26.0 * scale_factor } else { 0.0 };
+    let ta_gap = if title_h > 0.0 && artist_h > 0.0 { 8.0 * scale_factor } else { 0.0 };
+
+    let total_left_h = card_size as f32 + cov_gap + title_h + ta_gap + artist_h;
+    let block_x = (left_col_x + (left_col_w - meta_w) * 0.5).round() as i32;
     let card_x = (left_col_x + (left_col_w - card_size as f32) * 0.5).round() as i32;
-    let card_y = (((fh as f32) - total_left_h) * 0.5).max(40.0 * scale_factor).round() as i32;
+    let top_y = (((fh as f32) - total_left_h) * 0.5).max(36.0 * scale_factor).round() as i32;
 
     let sh_pad = (52.0 * scale_factor) as i32;
     let sh_off_y = (18.0 * scale_factor) as i32;
 
-    let ox = (card_x - sh_pad).max(0);
-    let oy = (card_y - sh_pad).max(0);
-    let ox_end = (card_x + card_size as i32 + sh_pad).min(fw as i32);
-    let oy_end = (card_y + card_size as i32 + sh_pad + (title_px * 4.5 + artist_px * 4.0) as i32).min(fh as i32);
+    let min_x = card_x.min(block_x);
+    let max_x = (card_x + card_size as i32).max(block_x + meta_w.ceil() as i32);
+    let ox = (min_x - sh_pad).max(0);
+    let oy = (top_y - sh_pad).max(0);
+    let ox_end = (max_x + sh_pad).min(fw as i32);
+    let oy_end = (top_y + total_left_h.ceil() as i32 + sh_pad + (36.0 * scale_factor) as i32).min(fh as i32);
     let ow = (ox_end - ox).max(4) as usize;
     let oh = (oy_end - oy).max(4) as usize;
     let mut rgba = vec![0u8; ow * oh * 4];
 
     let local_cx = card_x - ox;
-    let local_cy = card_y - oy;
+    let local_cy = top_y - oy;
+    let local_bx = block_x - ox;
 
-    if let Some(cov) = cover {
-        let cs = cov.card_size;
-        let sh_w = cs as i32 + sh_pad * 2;
-        let sh_h = cs as i32 + sh_pad * 2;
-        for sy in 0..sh_h {
-            let fy = local_cy + sh_off_y - sh_pad + sy;
-            if fy < 0 || fy >= oh as i32 { continue; }
-            let dy = ((sy - sh_pad).max(0) - (cs as i32)).max(sh_pad - sy).max(0) as f32;
-            for sx in 0..sh_w {
-                let fx = local_cx - sh_pad + sx;
-                if fx < 0 || fx >= ow as i32 { continue; }
-                let dx = ((sx - sh_pad).max(0) - (cs as i32)).max(sh_pad - sx).max(0) as f32;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < sh_pad as f32 {
-                    let fall = (1.0 - dist / sh_pad as f32).powi(2) * 0.22;
-                    let idx = (fy as usize * ow + fx as usize) * 4;
-                    blend_rgba_over_rgba(&mut rgba[idx..idx + 4], 0.0, 0.0, 0.0, fall);
+    if show_cover {
+        if let Some(cov) = cover {
+            let cs = cov.card_size;
+            let sh_w = cs as i32 + sh_pad * 2;
+            let sh_h = cs as i32 + sh_pad * 2;
+            for sy in 0..sh_h {
+                let fy = local_cy + sh_off_y - sh_pad + sy;
+                if fy < 0 || fy >= oh as i32 { continue; }
+                let dy = ((sy - sh_pad).max(0) - (cs as i32)).max(sh_pad - sy).max(0) as f32;
+                for sx in 0..sh_w {
+                    let fx = local_cx - sh_pad + sx;
+                    if fx < 0 || fx >= ow as i32 { continue; }
+                    let dx = ((sx - sh_pad).max(0) - (cs as i32)).max(sh_pad - sx).max(0) as f32;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist < sh_pad as f32 {
+                        let fall = (1.0 - dist / sh_pad as f32).powi(2) * 0.22;
+                        let idx = (fy as usize * ow + fx as usize) * 4;
+                        blend_rgba_over_rgba(&mut rgba[idx..idx + 4], 0.0, 0.0, 0.0, fall);
+                    }
                 }
             }
-        }
 
-        let radius = 12.0 * scale_factor;
-        let csf = cs as f32;
-        for ly in 0..cs {
-            let fy = local_cy + ly as i32;
-            if fy < 0 || fy >= oh as i32 { continue; }
-            for lx in 0..cs {
-                let fx = local_cx + lx as i32;
-                if fx < 0 || fx >= ow as i32 { continue; }
-                let px = lx as f32 + 0.5;
-                let py = ly as f32 + 0.5;
-                let qx = (px - csf * 0.5).abs() - (csf * 0.5 - radius);
-                let qy = (py - csf * 0.5).abs() - (csf * 0.5 - radius);
-                let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
-                let cov_a = (0.5 - dist).clamp(0.0, 1.0);
-                if cov_a <= 0.0 { continue; }
-                let cidx = (ly * cs + lx) * 4;
-                let oidx = (fy as usize * ow + fx as usize) * 4;
-                blend_rgba_over_rgba(
-                    &mut rgba[oidx..oidx + 4],
-                    cov.card_rgba[cidx] as f32 * cov_a,
-                    cov.card_rgba[cidx + 1] as f32 * cov_a,
-                    cov.card_rgba[cidx + 2] as f32 * cov_a,
-                    cov_a,
-                );
+            let radius = (12.0 * scale_factor).min(cs as f32 * 0.18);
+            let csf = cs as f32;
+            for ly in 0..cs {
+                let fy = local_cy + ly as i32;
+                if fy < 0 || fy >= oh as i32 { continue; }
+                for lx in 0..cs {
+                    let fx = local_cx + lx as i32;
+                    if fx < 0 || fx >= ow as i32 { continue; }
+                    let px = lx as f32 + 0.5;
+                    let py = ly as f32 + 0.5;
+                    let qx = (px - csf * 0.5).abs() - (csf * 0.5 - radius);
+                    let qy = (py - csf * 0.5).abs() - (csf * 0.5 - radius);
+                    let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
+                    let cov_a = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov_a <= 0.0 { continue; }
+                    let cidx = (ly * cs + lx) * 4;
+                    let oidx = (fy as usize * ow + fx as usize) * 4;
+                    blend_rgba_over_rgba(
+                        &mut rgba[oidx..oidx + 4],
+                        cov.card_rgba[cidx] as f32 * cov_a,
+                        cov.card_rgba[cidx + 1] as f32 * cov_a,
+                        cov.card_rgba[cidx + 2] as f32 * cov_a,
+                        cov_a,
+                    );
+                }
             }
         }
     }
 
-    let title_y = local_cy + card_size as i32 + (26.0 * scale_factor).round() as i32;
-    let after_title = draw_static_text_into_rgba(
-        &mut rgba, ow, oh, bold_font, title, title_px, 1.35,
-        local_cx, title_y, card_size as f32, [0xf8, 0xf9, 0xf7], 1.0,
-    );
-    let artist_y = after_title + (8.0 * scale_factor).round() as i32;
-    draw_static_text_into_rgba(
-        &mut rgba, ow, oh, med_font, artist, artist_px, 1.5,
-        local_cx, artist_y, card_size as f32, [255, 255, 255], 0.63,
-    );
+    let mut cur_y = local_cy + card_size as i32 + cov_gap.round() as i32;
+    if !title_str.is_empty() {
+        cur_y = draw_static_text_into_rgba(
+            &mut rgba, ow, oh, bold_font, title_str, title_px, 1.32,
+            local_bx, cur_y, meta_w, meta_align, [0xf8, 0xf9, 0xf7], 1.0,
+        );
+        cur_y += ta_gap.round() as i32;
+    }
+    if !artist_str.is_empty() {
+        draw_static_text_into_rgba(
+            &mut rgba, ow, oh, med_font, artist_str, artist_px, 1.45,
+            local_bx, cur_y, meta_w, meta_align, [255, 255, 255], 0.63,
+        );
+    }
 
     StaticOverlay { x: ox, y: oy, w: ow, h: oh, rgba }
 }
@@ -1753,18 +1845,42 @@ fn bake_portrait_header_overlay(
     med_font: &FontArc,
     title: &str,
     artist: &str,
+    show_cover: bool,
+    show_title: bool,
+    show_artist: bool,
+    title_scale: f32,
+    artist_scale: f32,
+    meta_align: &str,
     scale_factor: f32,
 ) -> (StaticOverlay, f32) {
-    let card_size = cover.map(|c| c.card_size).unwrap_or((112.0 * scale_factor).round() as usize);
+    let card_size = if show_cover {
+        cover.map(|c| c.card_size).unwrap_or((112.0 * scale_factor).round() as usize)
+    } else {
+        0
+    };
     let card_x = pad_x.round() as i32;
     let card_y = top_y.round() as i32;
     let sh_pad = (28.0 * scale_factor).round() as i32;
     let sh_off_y = (10.0 * scale_factor).round() as i32;
 
+    let text_gap = if show_cover && card_size > 0 { (24.0 * scale_factor).round() as i32 } else { 0 };
+    let text_abs_x = card_x + card_size as i32 + text_gap;
+    let text_max_w = ((fw as f32 - pad_x) - text_abs_x as f32).max(120.0 * scale_factor);
+
+    let title_px = (30.0 * (title_scale / 100.0) * scale_factor).max(12.0);
+    let artist_px = (21.0 * (artist_scale / 100.0) * scale_factor).max(10.0);
+    let title_str = if show_title { title.trim() } else { "" };
+    let artist_str = if show_artist { artist.trim() } else { "" };
+    let title_h = measure_wrapped_text_height(bold_font, title_str, title_px, 1.24, text_max_w);
+    let artist_h = measure_wrapped_text_height(med_font, artist_str, artist_px, 1.30, text_max_w);
+    let ta_gap = if title_h > 0.0 && artist_h > 0.0 { 4.0 * scale_factor } else { 0.0 };
+    let block_h = title_h + ta_gap + artist_h;
+    let header_h = (card_size as f32).max(block_h);
+
     let ox = (card_x - sh_pad).max(0);
     let oy = (card_y - sh_pad).max(0);
     let ox_end = (fw as i32 - pad_x.round() as i32 + sh_pad).min(fw as i32);
-    let oy_end = (card_y + card_size as i32 + sh_pad + (28.0 * scale_factor) as i32).min(fh as i32);
+    let oy_end = (card_y + header_h.ceil() as i32 + sh_pad + (32.0 * scale_factor) as i32).min(fh as i32);
     let ow = (ox_end - ox).max(4) as usize;
     let oh = (oy_end - oy).max(4) as usize;
     let mut rgba = vec![0u8; ow * oh * 4];
@@ -1772,77 +1888,74 @@ fn bake_portrait_header_overlay(
     let local_cx = card_x - ox;
     let local_cy = card_y - oy;
 
-    if let Some(cov) = cover {
-        let cs = cov.card_size;
-        let sh_w = cs as i32 + sh_pad * 2;
-        let sh_h = cs as i32 + sh_pad * 2;
-        for sy in 0..sh_h {
-            let fy = local_cy + sh_off_y - sh_pad + sy;
-            if fy < 0 || fy >= oh as i32 { continue; }
-            let dy = ((sy - sh_pad).max(0) - (cs as i32)).max(sh_pad - sy).max(0) as f32;
-            for sx in 0..sh_w {
-                let fx = local_cx - sh_pad + sx;
-                if fx < 0 || fx >= ow as i32 { continue; }
-                let dx = ((sx - sh_pad).max(0) - (cs as i32)).max(sh_pad - sx).max(0) as f32;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < sh_pad as f32 {
-                    let fall = (1.0 - dist / sh_pad as f32).powi(2) * 0.24;
-                    let idx = (fy as usize * ow + fx as usize) * 4;
-                    blend_rgba_over_rgba(&mut rgba[idx..idx + 4], 0.0, 0.0, 0.0, fall);
+    if show_cover {
+        if let Some(cov) = cover {
+            let cs = cov.card_size;
+            let sh_w = cs as i32 + sh_pad * 2;
+            let sh_h = cs as i32 + sh_pad * 2;
+            for sy in 0..sh_h {
+                let fy = local_cy + sh_off_y - sh_pad + sy;
+                if fy < 0 || fy >= oh as i32 { continue; }
+                let dy = ((sy - sh_pad).max(0) - (cs as i32)).max(sh_pad - sy).max(0) as f32;
+                for sx in 0..sh_w {
+                    let fx = local_cx - sh_pad + sx;
+                    if fx < 0 || fx >= ow as i32 { continue; }
+                    let dx = ((sx - sh_pad).max(0) - (cs as i32)).max(sh_pad - sx).max(0) as f32;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist < sh_pad as f32 {
+                        let fall = (1.0 - dist / sh_pad as f32).powi(2) * 0.24;
+                        let idx = (fy as usize * ow + fx as usize) * 4;
+                        blend_rgba_over_rgba(&mut rgba[idx..idx + 4], 0.0, 0.0, 0.0, fall);
+                    }
                 }
             }
-        }
 
-        let radius = (16.0 * scale_factor).min(cs as f32 * 0.22);
-        let csf = cs as f32;
-        for ly in 0..cs {
-            let fy = local_cy + ly as i32;
-            if fy < 0 || fy >= oh as i32 { continue; }
-            for lx in 0..cs {
-                let fx = local_cx + lx as i32;
-                if fx < 0 || fx >= ow as i32 { continue; }
-                let px = lx as f32 + 0.5;
-                let py = ly as f32 + 0.5;
-                let qx = (px - csf * 0.5).abs() - (csf * 0.5 - radius);
-                let qy = (py - csf * 0.5).abs() - (csf * 0.5 - radius);
-                let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
-                let cov_a = (0.5 - dist).clamp(0.0, 1.0);
-                if cov_a <= 0.0 { continue; }
-                let cidx = (ly * cs + lx) * 4;
-                let oidx = (fy as usize * ow + fx as usize) * 4;
-                blend_rgba_over_rgba(
-                    &mut rgba[oidx..oidx + 4],
-                    cov.card_rgba[cidx] as f32 * cov_a,
-                    cov.card_rgba[cidx + 1] as f32 * cov_a,
-                    cov.card_rgba[cidx + 2] as f32 * cov_a,
-                    cov_a,
-                );
+            let radius = (16.0 * scale_factor).min(cs as f32 * 0.22);
+            let csf = cs as f32;
+            for ly in 0..cs {
+                let fy = local_cy + ly as i32;
+                if fy < 0 || fy >= oh as i32 { continue; }
+                for lx in 0..cs {
+                    let fx = local_cx + lx as i32;
+                    if fx < 0 || fx >= ow as i32 { continue; }
+                    let px = lx as f32 + 0.5;
+                    let py = ly as f32 + 0.5;
+                    let qx = (px - csf * 0.5).abs() - (csf * 0.5 - radius);
+                    let qy = (py - csf * 0.5).abs() - (csf * 0.5 - radius);
+                    let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
+                    let cov_a = (0.5 - dist).clamp(0.0, 1.0);
+                    if cov_a <= 0.0 { continue; }
+                    let cidx = (ly * cs + lx) * 4;
+                    let oidx = (fy as usize * ow + fx as usize) * 4;
+                    blend_rgba_over_rgba(
+                        &mut rgba[oidx..oidx + 4],
+                        cov.card_rgba[cidx] as f32 * cov_a,
+                        cov.card_rgba[cidx + 1] as f32 * cov_a,
+                        cov.card_rgba[cidx + 2] as f32 * cov_a,
+                        cov_a,
+                    );
+                }
             }
         }
     }
 
-    let text_gap = (24.0 * scale_factor).round() as i32;
-    let text_x = if cover.is_some() {
-        local_cx + card_size as i32 + text_gap
-    } else {
-        local_cx
-    };
-    let text_max_w = ((fw as f32 - pad_x) - (ox + text_x) as f32).max(120.0 * scale_factor);
-    let title_px = (30.0 * scale_factor).max(12.0);
-    let artist_px = (21.0 * scale_factor).max(10.0);
-    let block_h = title_px * 1.25 + 6.0 * scale_factor + artist_px * 1.3;
-    let title_y = local_cy + (((card_size as f32 - block_h) * 0.5).max(0.0)).round() as i32;
+    let text_x = text_abs_x - ox;
+    let mut cur_y = local_cy + (((header_h - block_h) * 0.5).max(0.0)).round() as i32;
+    if !title_str.is_empty() {
+        cur_y = draw_static_text_into_rgba(
+            &mut rgba, ow, oh, bold_font, title_str, title_px, 1.24,
+            text_x, cur_y, text_max_w, meta_align, [0xf8, 0xf9, 0xf7], 1.0,
+        );
+        cur_y += ta_gap.round() as i32;
+    }
+    if !artist_str.is_empty() {
+        draw_static_text_into_rgba(
+            &mut rgba, ow, oh, med_font, artist_str, artist_px, 1.30,
+            text_x, cur_y, text_max_w, meta_align, [255, 255, 255], 0.68,
+        );
+    }
 
-    let after_title = draw_static_text_into_rgba(
-        &mut rgba, ow, oh, bold_font, title, title_px, 1.25,
-        text_x, title_y, text_max_w, [0xf8, 0xf9, 0xf7], 1.0,
-    );
-    draw_static_text_into_rgba(
-        &mut rgba, ow, oh, med_font, artist, artist_px, 1.3,
-        text_x, after_title + (4.0 * scale_factor).round() as i32, text_max_w, [255, 255, 255], 0.68,
-    );
-
-    let header_bottom = top_y + card_size as f32 + 34.0 * scale_factor;
+    let header_bottom = top_y + header_h + 34.0 * scale_factor;
     (StaticOverlay { x: ox, y: oy, w: ow, h: oh, rgba }, header_bottom)
 }
 
@@ -2517,11 +2630,12 @@ fn render_frame(
         FrameCanvas::Rgb(rgb)
     };
 
+    let has_meta = cfg.show_cover || cfg.show_title || cfg.show_artist;
     let (cover_split, lyrics_vis) = intro_outro_progress(
         t_s,
         first_lyric_t,
         last_lyric_end_t,
-        cfg.intro_outro_split && cfg.show_cover,
+        cfg.intro_outro_split && has_meta,
     );
 
     // Static cover/title overlay (landscape left column OR portrait 9:16 top header)
@@ -2543,7 +2657,7 @@ fn render_frame(
     }
 
     // Portrait 9:16 bottom progress bar
-    if is_portrait && cfg.show_cover {
+    if is_portrait && has_meta {
         draw_portrait_progress_bar(
             &mut canvas,
             w,
@@ -2578,8 +2692,8 @@ fn render_frame(
 
     let time_s = t_s - (cfg.offset_ms as f64 / 1000.0);
     let active = active_cue_at(cues, time_s);
-    let anchor_y = if is_portrait && cfg.show_cover {
-        (h as f32) * 0.36
+    let anchor_y = if is_portrait && has_meta {
+        ((h as f32) * 0.36).max(portrait_top_clip + 90.0 * scale_factor)
     } else {
         (h as f32) * 0.32
     };
@@ -2628,7 +2742,7 @@ fn render_frame(
         }
 
         // Smooth vertical viewport clipping for 9:16 + intro/outro fade!
-        let viewport_fade = (if is_portrait && cfg.show_cover {
+        let viewport_fade = (if is_portrait && has_meta {
             let top_f = ((screen_y - portrait_top_clip) / fade_zone).clamp(0.0, 1.0);
             let bot_f = ((portrait_bottom_clip - (screen_y + row.height)) / fade_zone).clamp(0.0, 1.0);
             top_f.min(bot_f)
@@ -2899,23 +3013,37 @@ where
 
     let (bold_font, med_font) = load_fonts(&config.font_family);
 
-    let (left_col_x, left_col_w, lyrics_x, lyrics_w, resolved_align) = if is_portrait {
+    let has_meta = config.show_cover || config.show_title || config.show_artist;
+    let resolved_align = match config.text_align.as_str() {
+        "center" => "center",
+        "right" => "right",
+        _ => "left",
+    };
+    let resolved_meta_align = match config.meta_align.as_str() {
+        "center" => "center",
+        "right" => "right",
+        _ => "left",
+    };
+
+    let (left_col_x, left_col_w, lyrics_x, lyrics_w) = if is_portrait {
         let pad_x = 68.0 * scale_factor;
-        let align = if config.text_align == "auto" { "left" } else { config.text_align.as_str() };
-        (0.0, 0.0, pad_x, (w as f32) - pad_x * 2.0, align)
-    } else if config.show_cover {
+        (0.0, 0.0, pad_x, (w as f32) - pad_x * 2.0)
+    } else if has_meta {
         let pad_x = ((w as f32) * 0.05).clamp(30.0 * scale_factor, 88.0 * scale_factor);
-        let gap = ((w as f32) * 0.06).clamp(30.0 * scale_factor, 100.0 * scale_factor);
+        let gap = ((w as f32) * 0.055).clamp(28.0 * scale_factor, 96.0 * scale_factor);
         let inner = (w as f32) - pad_x * 2.0 - gap;
-        let lw_col = inner * (0.87 / 2.0);
-        let rw_col = inner * (1.13 / 2.0);
-        let align = if config.text_align == "auto" { "left" } else { config.text_align.as_str() };
-        (pad_x, lw_col, pad_x + lw_col + gap, rw_col, align)
+        let left_weight = if config.show_cover {
+            (0.87 + ((config.cover_scale - 100.0).max(0.0) / 100.0) * 0.18).min(1.05)
+        } else {
+            0.76
+        };
+        let lw_col = inner * (left_weight / 2.0);
+        let rw_col = inner - lw_col;
+        (pad_x, lw_col, pad_x + lw_col + gap, rw_col)
     } else {
-        let max_c = (780.0 * scale_factor).min((w as f32) * 0.84);
+        let max_c = (980.0 * scale_factor).min((w as f32) * 0.86);
         let lx = ((w as f32) - max_c) * 0.5;
-        let align = if config.text_align == "auto" { "center" } else { config.text_align.as_str() };
-        (0.0, 0.0, lx, max_c, align)
+        (0.0, 0.0, lx, max_c)
     };
 
     let base_px = if is_portrait {
@@ -2923,7 +3051,7 @@ where
     } else {
         ((w as f32) * 0.028).clamp(23.0 * scale_factor, 44.0 * scale_factor)
     };
-    let px_size = (base_px * (config.text_scale / 100.0)).max(16.0);
+    let px_size = (base_px * (config.text_scale / 100.0)).max(14.0);
     let scaled_font = bold_font.as_scaled(css_px_scale(&bold_font, px_size));
     let line_height = px_size * 1.4;
     let font_h = scaled_font.ascent() - scaled_font.descent();
@@ -2936,7 +3064,7 @@ where
         config.split_bg_vocals,
         config.duet_alignment,
         config.show_romanization,
-        config.intro_outro_split && config.show_cover,
+        config.intro_outro_split && has_meta,
     );
     let first_lyric_t = cues
         .iter()
@@ -2966,17 +3094,17 @@ where
     );
 
     let card_px = if is_portrait {
-        (112.0 * (config.cover_scale / 100.0) * scale_factor).clamp(56.0, 260.0) as usize
+        (112.0 * (config.cover_scale / 100.0) * scale_factor).clamp(44.0 * scale_factor, 240.0 * scale_factor) as usize
     } else {
-        let max_cover_h = ((h as f32) - 285.0 * scale_factor).max(72.0 * scale_factor);
+        let max_cover_h = ((h as f32) - 140.0 * scale_factor).max(72.0 * scale_factor);
         ((390.0 * (config.cover_scale / 100.0) * scale_factor)
             .min(left_col_w.max(200.0))
             .min(max_cover_h))
-        .clamp(72.0, 1120.0) as usize
+        .clamp(64.0, 1440.0) as usize
     };
     let cover = load_cover_assets(cover_path, card_px);
 
-    let (static_overlay, portrait_top_clip) = if config.show_cover {
+    let (static_overlay, portrait_top_clip) = if has_meta {
         if is_portrait {
             let (ov, top_clip) = bake_portrait_header_overlay(
                 w,
@@ -2988,12 +3116,33 @@ where
                 &med_font,
                 title,
                 artist,
+                config.show_cover,
+                config.show_title,
+                config.show_artist,
+                config.title_scale,
+                config.artist_scale,
+                resolved_meta_align,
                 scale_factor,
             );
             (Some(ov), top_clip)
         } else {
             let ov = bake_left_column_overlay(
-                w, h, left_col_x, left_col_w, cover.as_ref(), &bold_font, &med_font, title, artist, scale_factor,
+                w,
+                h,
+                left_col_x,
+                left_col_w,
+                cover.as_ref(),
+                &bold_font,
+                &med_font,
+                title,
+                artist,
+                config.show_cover,
+                config.show_title,
+                config.show_artist,
+                config.title_scale,
+                config.artist_scale,
+                resolved_meta_align,
+                scale_factor,
             );
             (Some(ov), 0.0)
         }
@@ -3006,7 +3155,7 @@ where
     let clock_scaled = med_font.as_scaled(css_px_scale(&med_font, clock_px));
     let clock_ascent = clock_scaled.ascent();
     let mut clock_glyphs = HashMap::new();
-    if is_portrait && config.show_cover {
+    if is_portrait && has_meta {
         for ch in "0123456789:-".chars() {
             if let Some(g) = cache_glyph_for(&med_font, clock_px, ch) {
                 clock_glyphs.insert(ch, g);
@@ -3023,7 +3172,7 @@ where
         (build_tesify_base_bg_rgb(bg_w, bg_h), build_tesify_shade_alpha(bg_w, bg_h))
     };
 
-    let last_end_sec = if config.intro_outro_split && config.show_cover {
+    let last_end_sec = if config.intro_outro_split && has_meta {
         (last_lyric_end_t + 2.8).max(cues.last().map(|c| c.end_s + 2.5).unwrap_or(30.0))
     } else {
         cues.last().map(|c| c.end_s + 2.5).unwrap_or(30.0)
@@ -3432,8 +3581,13 @@ mod tests {
             font_family: "Manrope".into(),
             text_scale: 100.0,
             cover_scale: 100.0,
-            text_align: "auto".into(),
+            title_scale: 100.0,
+            artist_scale: 100.0,
+            text_align: "left".into(),
+            meta_align: "left".into(),
             show_cover: true,
+            show_title: true,
+            show_artist: true,
             animated_background: false,
             split_bg_vocals: true,
             duet_alignment: true,

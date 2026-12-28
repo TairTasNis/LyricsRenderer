@@ -1,3 +1,4 @@
+pub mod fonts;
 pub mod link_resolver;
 pub mod lyrics;
 pub mod renderer;
@@ -9,6 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
+
+use fonts::{
+    delete_custom_font as delete_custom_font_impl,
+    import_custom_font as import_custom_font_impl,
+    list_custom_fonts as list_custom_fonts_impl,
+    CustomFontInfo,
+};
 
 use link_resolver::{resolve_track_link as resolve_track_link_impl, ResolvedTrackLink};
 use lyrics::repository::search_all_lyrics;
@@ -44,6 +52,24 @@ async fn search_lyrics(
         duration.as_deref(),
     )
     .await)
+}
+
+#[tauri::command]
+async fn list_custom_fonts(state: State<'_, AppState>) -> Result<Vec<CustomFontInfo>, String> {
+    Ok(list_custom_fonts_impl(&state.media_server).await)
+}
+
+#[tauri::command]
+async fn import_custom_font(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<CustomFontInfo, String> {
+    import_custom_font_impl(&state.media_server, &source_path).await
+}
+
+#[tauri::command]
+async fn delete_custom_font(file_name: String) -> Result<(), String> {
+    delete_custom_font_impl(&file_name).await
 }
 
 #[tauri::command]
@@ -220,6 +246,9 @@ pub fn run() {
             resolve_track_link,
             search_yt_tracks,
             load_yt_audio,
+            list_custom_fonts,
+            import_custom_font,
+            delete_custom_font,
             get_default_output_path,
             render_lyrics_video,
             cancel_render,
