@@ -978,7 +978,11 @@ pub async fn load_youtube_music_audio_with_hints(
             return Err("Не указано название трека для загрузки аудио".to_string());
         }
         let cache_key = format!("{}|{}", query.to_lowercase(), target_duration_sec.unwrap_or(0));
-        if let Some(cached) = QUERY_CACHE.read().await.get(&cache_key).cloned() {
+        let cached_pick = {
+            let guard = QUERY_CACHE.read().await;
+            guard.get(&cache_key).cloned()
+        };
+        if let Some(cached) = cached_pick {
             cached
         } else {
             let mut candidates = search_ytm_innertube(&query).await;

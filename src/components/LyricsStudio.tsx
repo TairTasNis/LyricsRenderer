@@ -650,6 +650,8 @@ export function LyricsStudio({
   const totalDurRef = useRef(totalDurationSec);
   totalDurRef.current = totalDurationSec;
 
+  const audioReqRef = useRef(0);
+
   const loadAudio = async (override?: {
     title?: string;
     artist?: string;
@@ -657,6 +659,7 @@ export function LyricsStudio({
     videoId?: string | null;
     coverUrl?: string | null;
   }): Promise<AudioTrackInfo | null> => {
+    const myReq = ++audioReqRef.current;
     setAudioLoading(true);
     setAudioError(null);
     const useVideoId = override && 'videoId' in override ? override.videoId ?? null : audioOverride.videoId;
@@ -669,14 +672,18 @@ export function LyricsStudio({
         preferredVideoId: useVideoId,
         preferredCoverUrl: useCoverUrl,
       });
+      if (myReq !== audioReqRef.current) return null;
       setAudioInfo(info);
       setAudioOverride({ videoId: info.videoId, coverUrl: useCoverUrl });
       return info;
     } catch (err) {
+      if (myReq !== audioReqRef.current) return null;
       setAudioError(err instanceof Error ? err.message : String(err));
       return null;
     } finally {
-      setAudioLoading(false);
+      if (myReq === audioReqRef.current) {
+        setAudioLoading(false);
+      }
     }
   };
 

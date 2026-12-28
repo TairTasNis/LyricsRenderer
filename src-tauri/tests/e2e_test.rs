@@ -116,3 +116,36 @@ async fn test_full_rust_pipeline() {
 
     let _ = std::fs::remove_file(&rendered);
 }
+
+#[tokio::test]
+#[ignore]
+async fn debug_search_to_studio_flow() {
+    use lyrics_viewer_lib::ytmusic::load_youtube_music_audio_with_hints;
+    use std::time::Instant;
+
+    let res = search_all_lyrics("ток - zhanulka", None, None, None).await;
+    println!(
+        "SEARCH: resolved=({:?}, {:?}, {:?}) best={:?}",
+        res.resolved.title, res.resolved.artist, res.resolved.duration_sec, res.best_source_id
+    );
+    let best = res
+        .sources
+        .iter()
+        .find(|s| Some(&s.id) == res.best_source_id.as_ref() && s.status == "found")
+        .or_else(|| res.sources.iter().find(|s| s.status == "found"))
+        .expect("no source found");
+    let t = best.matched_title.clone().unwrap_or_else(|| res.resolved.title.clone());
+    let a = best.matched_artist.clone().unwrap_or_else(|| res.resolved.artist.clone());
+    let d = best.matched_duration_sec.or(res.resolved.duration_sec);
+    println!("BEST: id={} matched=({:?}, {:?}, {:?}) -> query=({:?}, {:?}, {:?})", best.id, best.matched_title, best.matched_artist, best.matched_duration_sec, t, a, d);
+
+    let server = LocalMediaServer::start().await.unwrap();
+    let t0 = Instant::now();
+    // Simulate App.tsx prefetch + LyricsStudio mount calling load_yt_audio concurrently!
+    let f1 = load_youtube_music_audio_with_hints(&server, &t, &a, d, None, None);
+    let f2 = load_youtube_music_audio_with_hints(&server, &t, &a, d, None, None);
+    let (r1, r2) = tokio::join!(f1, f2);
+    println!("CONCURRENT DONE in {:?}: r1={:?} | r2={:?}", t0.elapsed(), r1.as_ref().map(|x| (&x.video_id, x.duration_sec)), r2.as_ref().map(|x| (&x.video_id, x.duration_sec)));
+    r1.expect("r1 failed");
+    r2.expect("r2 failed");
+}
