@@ -41,9 +41,9 @@ async fn test_full_rust_pipeline() {
     let out_path = std::env::temp_dir().join("lyrics_viewer_tesify_e2e.mp4");
     let out_str = out_path.to_string_lossy().into_owned();
     let cfg = AnimationConfig {
-        width: 1280,
-        height: 720,
-        fps: 30,
+        width: 1920,
+        height: 1080,
+        fps: 60,
         animation_mode: "letter".to_string(),
         font_family: "Manrope".to_string(),
         text_scale: 100.0,
@@ -58,7 +58,7 @@ async fn test_full_rust_pipeline() {
         upcoming_base_opacity: 0.60,
         offset_ms: 0,
         start_sec: Some(27.0),
-        end_sec: Some(29.0),
+        end_sec: Some(30.0),
         include_audio: true,
     };
 

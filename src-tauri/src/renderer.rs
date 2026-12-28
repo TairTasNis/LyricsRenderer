@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
@@ -20,36 +21,16 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 static MANROPE_EXTRABOLD: &[u8] = include_bytes!("../assets/fonts/Manrope-ExtraBold.ttf");
 static MANROPE_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Manrope-Medium.ttf");
 
-fn default_true() -> bool {
-    true
-}
-fn default_mode() -> String {
-    "letter".to_string()
-}
-fn default_font() -> String {
-    "Manrope".to_string()
-}
-fn default_align() -> String {
-    "auto".to_string()
-}
-fn default_100() -> f32 {
-    100.0
-}
-fn default_45() -> f32 {
-    45.0
-}
-fn default_640() -> f32 {
-    640.0
-}
-fn default_past_min_op() -> f32 {
-    0.16
-}
-fn default_upcoming_op() -> f32 {
-    0.60
-}
-fn default_blur_max() -> f32 {
-    2.5
-}
+fn default_true() -> bool { true }
+fn default_mode() -> String { "letter".to_string() }
+fn default_font() -> String { "Manrope".to_string() }
+fn default_align() -> String { "auto".to_string() }
+fn default_100() -> f32 { 100.0 }
+fn default_45() -> f32 { 45.0 }
+fn default_640() -> f32 { 640.0 }
+fn default_past_min_op() -> f32 { 0.16 }
+fn default_upcoming_op() -> f32 { 0.60 }
+fn default_blur_max() -> f32 { 2.5 }
 
 /// 1:1 TesifyV2 Lyrics Appearance + Motion Config
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,27 +42,27 @@ pub struct AnimationConfig {
     #[serde(default = "default_mode")]
     pub animation_mode: String, // "letter" | "word" | "line"
     #[serde(default = "default_font")]
-    pub font_family: String, // "Manrope" | "Segoe UI" | "Arial" | "Calibri" | "Verdana" | "Georgia"
+    pub font_family: String,
     #[serde(default = "default_100")]
-    pub text_scale: f32, // 70..150 (TesifyV2 --lyrics-text-scale %)
+    pub text_scale: f32,
     #[serde(default = "default_100")]
-    pub cover_scale: f32, // 60..125 (TesifyV2 --lyrics-cover-scale %)
+    pub cover_scale: f32,
     #[serde(default = "default_align")]
     pub text_align: String, // "auto" | "left" | "center" | "right"
     #[serde(default = "default_true")]
-    pub show_cover: bool, // TesifyV2 2-column cover+lyrics layout
+    pub show_cover: bool,
     #[serde(default = "default_true")]
-    pub animated_background: bool, // TesifyV2 3-orbit cover blur background
+    pub animated_background: bool,
     #[serde(default = "default_640")]
-    pub row_transition_ms: f32, // TesifyV2 exact 640ms --ease-drawer
+    pub row_transition_ms: f32,
     #[serde(default = "default_45")]
-    pub row_stagger_ms: f32, // TesifyV2 exact 45ms stagger (max 5 rows)
+    pub row_stagger_ms: f32,
     #[serde(default = "default_blur_max")]
-    pub max_line_blur_px: f32, // TesifyV2 exact 2.5px max blur
+    pub max_line_blur_px: f32,
     #[serde(default = "default_past_min_op")]
-    pub past_min_opacity: f32, // TesifyV2 exact 0.16 (or 0.0 to fade completely)
+    pub past_min_opacity: f32,
     #[serde(default = "default_upcoming_op")]
-    pub upcoming_base_opacity: f32, // TesifyV2 exact 0.60
+    pub upcoming_base_opacity: f32,
     #[serde(default)]
     pub offset_ms: i64,
     pub start_sec: Option<f64>,
@@ -103,7 +84,56 @@ pub struct RenderProgressEvent {
 }
 
 // ============================================================================
-// Exact CSS cubic-bezier(x1, y1, x2, y2) solver (1:1 Chromium math!)
+// Auto-detect Hardware GPU H.264 Encoder (NVENC / AMF / QSV -> fallback x264)
+// ============================================================================
+#[derive(Clone, Copy, Debug)]
+enum VideoEncoder {
+    Nvenc,
+    Amf,
+    Qsv,
+    X264,
+}
+
+static DETECTED_ENCODER: OnceLock<VideoEncoder> = OnceLock::new();
+
+fn detect_video_encoder() -> VideoEncoder {
+    *DETECTED_ENCODER.get_or_init(|| {
+        for (name, enc) in [
+            ("h264_nvenc", VideoEncoder::Nvenc),
+            ("h264_amf", VideoEncoder::Amf),
+            ("h264_qsv", VideoEncoder::Qsv),
+        ] {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=256x256:d=0.05",
+                "-c:v",
+                name,
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Ok(status) = cmd.status() {
+                if status.success() {
+                    return enc;
+                }
+            }
+        }
+        VideoEncoder::X264
+    })
+}
+
+// ============================================================================
+// Exact CSS cubic-bezier(x1, y1, x2, y2) solver (1:1 TesifyV2!)
 // ============================================================================
 #[derive(Clone, Copy)]
 struct CubicBezier {
@@ -114,7 +144,6 @@ struct CubicBezier {
 }
 
 impl CubicBezier {
-    // Exact tokens from D:\TesifyV2\Frontend\src\shared\styles\global.css
     const EASE_DRAWER: Self = Self { x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0 };
     const EASE_OUT: Self = Self { x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 };
     const EASE_IN_OUT: Self = Self { x1: 0.77, y1: 0.0, x2: 0.175, y2: 1.0 };
@@ -154,15 +183,21 @@ impl CubicBezier {
     }
 }
 
-/// Exact port of TesifyV2 `rowStaggerDelay(index, lead, direction)` from timing.ts
 #[inline]
 fn row_stagger_delay_ms(index: usize, lead: usize, stagger_ms: f64) -> f64 {
     let dist = index.saturating_sub(lead).min(5);
     dist as f64 * stagger_ms
 }
 
+#[inline]
+fn css_px_scale(font: &FontArc, css_px: f32) -> PxScale {
+    let upem = font.units_per_em().unwrap_or(1000.0);
+    let h = font.height_unscaled();
+    PxScale::from(css_px * (h / upem))
+}
+
 // ============================================================================
-// Cue Model (exact port of TesifyV2 timing.ts `lyricCues`)
+// Cue Model (exact port of TesifyV2 timing.ts)
 // ============================================================================
 #[derive(Debug, Clone)]
 struct CueWord {
@@ -173,7 +208,7 @@ struct CueWord {
 
 #[derive(Debug, Clone)]
 enum CueKind {
-    Lyrics { text: String, words: Vec<CueWord> },
+    Lyrics { words: Vec<CueWord> },
     Countdown,
 }
 
@@ -205,8 +240,6 @@ fn build_lyric_cues(lines: &[LyricLine], offset_s: f64) -> Vec<Cue> {
         let explicit_end_s = line.end_ms.map(|e| e as f64 / 1000.0).filter(|&e| e > start_s);
         let end_s = explicit_end_s.unwrap_or_else(|| next_start_s.min(start_s + 4.0));
 
-        // Build word list with exact word-to-word delta so letter-by-letter animation
-        // smoothly spans the full delta between consecutive words (e.g. 0.50s -> 1.50s = 1.00s)!
         let mut words: Vec<CueWord> = Vec::new();
         if !line.words.is_empty() {
             for (wi, w) in line.words.iter().enumerate() {
@@ -234,7 +267,6 @@ fn build_lyric_cues(lines: &[LyricLine], offset_s: f64) -> Vec<Cue> {
                 });
             }
         } else {
-            // Line-synced: distribute words proportionally across the line span
             let span = (next_start_s - start_s).max(0.3) * 0.92;
             let raw_words: Vec<&str> = line.text.split_whitespace().collect();
             let total_chars: usize = raw_words.iter().map(|w| w.chars().count()).sum::<usize>().max(1);
@@ -258,16 +290,14 @@ fn build_lyric_cues(lines: &[LyricLine], offset_s: f64) -> Vec<Cue> {
         cues.push(Cue {
             start_s,
             end_s,
-            kind: CueKind::Lyrics {
-                text: line.text.clone(),
-                words,
-            },
+            kind: CueKind::Lyrics { words },
         });
     }
 
     cues
 }
 
+#[inline]
 fn active_cue_at(cues: &[Cue], time_s: f64) -> isize {
     let mut low = 0isize;
     let mut high = cues.len() as isize - 1;
@@ -285,7 +315,7 @@ fn active_cue_at(cues: &[Cue], time_s: f64) -> isize {
 }
 
 // ============================================================================
-// Pre-laid-out Row & Glyph Cache
+// Pre-laid-out Row + Pre-Baked 1-Channel Alpha Blur Pyramid!
 // ============================================================================
 #[derive(Clone)]
 struct LayoutLetter {
@@ -298,7 +328,14 @@ struct LayoutLetter {
     word_end_s: f64,
 }
 
-#[derive(Clone)]
+struct CachedGlyph {
+    width: usize,
+    height: usize,
+    min_x: i32,
+    min_y: i32,
+    alpha: Vec<u8>,
+}
+
 struct LayoutRow {
     offset_top: f32,
     height: f32,
@@ -306,14 +343,14 @@ struct LayoutRow {
     start_s: f64,
     end_s: f64,
     letters: Vec<LayoutLetter>,
-}
-
-struct CachedGlyph {
-    width: usize,
-    height: usize,
-    min_x: i32,
-    min_y: i32,
-    alpha: Vec<u8>,
+    /// Tight horizontal crop inside `lyrics_w` so inactive/active masks are minimal!
+    bbox_x: i32,
+    mask_w: usize,
+    mask_h: usize,
+    pad: i32,
+    /// Pre-baked 1-channel `u8` masks indexed by blur radius `0..=max_blur_r`!
+    /// Inactive rows (~12 of 13 on screen) do ZERO rasterization & ZERO blur per frame!
+    blur_masks: Vec<Vec<u8>>,
 }
 
 fn load_fonts(family: &str) -> (FontArc, FontArc) {
@@ -342,29 +379,96 @@ fn load_fonts(family: &str) -> (FontArc, FontArc) {
     (manrope_bold, manrope_med)
 }
 
-/// Convert CSS `font-size` (units_per_em) to `ab_glyph::PxScale` (ascent - descent)
-/// so Rust renders 100% pixel-identical glyph sizes to HTML5 Canvas / CSS!
-#[inline]
-fn css_px_scale(font: &FontArc, css_px: f32) -> PxScale {
-    let upem = font.units_per_em().unwrap_or(1000.0);
-    let h = font.height_unscaled();
-    PxScale::from(css_px * (h / upem))
+fn cache_glyph_for(font: &FontArc, px_size: f32, ch: char) -> Option<CachedGlyph> {
+    let scale = css_px_scale(font, px_size);
+    let glyph = font.glyph_id(ch).with_scale(scale);
+    let outlined = font.outline_glyph(glyph)?;
+    let bounds = outlined.px_bounds();
+    let w = bounds.width().ceil().max(1.0) as usize;
+    let h = bounds.height().ceil().max(1.0) as usize;
+    let mut alpha = vec![0u8; w * h];
+    outlined.draw(|x, y, v| {
+        let ix = x as usize;
+        let iy = y as usize;
+        if ix < w && iy < h {
+            alpha[iy * w + ix] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    });
+    Some(CachedGlyph {
+        width: w,
+        height: h,
+        min_x: bounds.min.x.floor() as i32,
+        min_y: bounds.min.y.floor() as i32,
+        alpha,
+    })
 }
 
-fn layout_cues(
+/// Fast O(N) 1-channel `u8` 2-pass separable box blur (4x faster than RGBA!)
+fn blur_alpha_1ch(src_in: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    if r == 0 || w < 2 || h < 2 {
+        return src_in.to_vec();
+    }
+    let mut buf = src_in.to_vec();
+    let mut tmp = vec![0u8; buf.len()];
+    let div = (2 * r + 1) as u32;
+    let wm1 = w - 1;
+    let hm1 = h - 1;
+
+    for _ in 0..2 {
+        // Horizontal
+        for y in 0..h {
+            let row = y * w;
+            let mut sum = buf[row] as u32 * (r as u32 + 1);
+            for i in 1..=r {
+                sum += buf[row + i.min(wm1)] as u32;
+            }
+            for x in 0..w {
+                tmp[row + x] = (sum / div) as u8;
+                sum = sum + buf[row + (x + r + 1).min(wm1)] as u32 - buf[row + x.saturating_sub(r)] as u32;
+            }
+        }
+        // Vertical
+        for x in 0..w {
+            let mut sum = tmp[x] as u32 * (r as u32 + 1);
+            for i in 1..=r {
+                sum += tmp[i.min(hm1) * w + x] as u32;
+            }
+            for y in 0..h {
+                buf[y * w + x] = (sum / div) as u8;
+                sum = sum + tmp[(y + r + 1).min(hm1) * w + x] as u32 - tmp[y.saturating_sub(r) * w + x] as u32;
+            }
+        }
+    }
+    buf
+}
+
+fn layout_and_bake_rows(
     cues: &[Cue],
     font: &FontArc,
     px_size: f32,
+    ascent: f32,
     max_width: f32,
     align: &str,
     pad_v: f32,
     top_pad: f32,
-) -> Vec<LayoutRow> {
+    max_blur_px: f32,
+    scale_factor: f32,
+) -> (Vec<LayoutRow>, HashMap<char, CachedGlyph>) {
     let scale = css_px_scale(font, px_size);
     let scaled = font.as_scaled(scale);
-    let line_height = px_size * 1.4; // Exact TesifyV2 `line-height: 1.4`!
-    let letter_spacing = -0.9 * (px_size / 42.0); // Exact TesifyV2 `letter-spacing: -.9px`!
+    let line_height = px_size * 1.4;
+    let letter_spacing = -0.9 * (px_size / 42.0);
     let space_adv = scaled.h_advance(font.glyph_id(' '));
+
+    let mut glyphs: HashMap<char, CachedGlyph> = HashMap::new();
+    for ch in "0123456789:".chars() {
+        if let Some(g) = cache_glyph_for(font, px_size, ch) {
+            glyphs.insert(ch, g);
+        }
+    }
+
+    let max_blur_r = (max_blur_px.ceil() as usize).min(16);
+    let row_pad = ((max_blur_r as i32) * 2 + (14.0 * scale_factor) as i32).max(16);
 
     let mut rows_out = Vec::with_capacity(cues.len());
     let mut cursor_y = top_pad;
@@ -380,10 +484,15 @@ fn layout_cues(
                     start_s: cue.start_s,
                     end_s: cue.end_s,
                     letters: Vec::new(),
+                    bbox_x: 0,
+                    mask_w: 0,
+                    mask_h: 0,
+                    pad: row_pad,
+                    blur_masks: Vec::new(),
                 });
                 cursor_y += h;
             }
-            CueKind::Lyrics { words, .. } => {
+            CueKind::Lyrics { words } => {
                 let mut wrapped: Vec<Vec<LayoutLetter>> = Vec::new();
                 let mut cur_line: Vec<LayoutLetter> = Vec::new();
                 let mut cur_x = 0.0f32;
@@ -393,6 +502,11 @@ fn layout_cues(
                     let w_count = chars.len().max(1);
                     let mut word_w = 0.0f32;
                     for &ch in &chars {
+                        if ch != ' ' && !glyphs.contains_key(&ch) {
+                            if let Some(g) = cache_glyph_for(font, px_size, ch) {
+                                glyphs.insert(ch, g);
+                            }
+                        }
                         word_w += (scaled.h_advance(font.glyph_id(ch)) + letter_spacing).max(1.0);
                     }
                     let needed = if cur_line.is_empty() { word_w } else { space_adv + word_w };
@@ -423,6 +537,9 @@ fn layout_cues(
 
                 let line_count = wrapped.len().max(1);
                 let mut flat = Vec::new();
+                let mut min_lx = i32::MAX;
+                let mut max_lx = i32::MIN;
+
                 for (ri, rline) in wrapped.into_iter().enumerate() {
                     let rw = rline
                         .last()
@@ -437,11 +554,56 @@ fn layout_cues(
                     for mut lt in rline {
                         lt.x += x_off;
                         lt.y = y;
+                        if let Some(g) = glyphs.get(&lt.ch) {
+                            let gx0 = lt.x.round() as i32 + g.min_x;
+                            let gx1 = gx0 + g.width as i32;
+                            min_lx = min_lx.min(gx0);
+                            max_lx = max_lx.max(gx1);
+                        }
                         flat.push(lt);
                     }
                 }
 
                 let h = line_count as f32 * line_height + pad_v * 2.0;
+                if min_lx > max_lx {
+                    min_lx = 0;
+                    max_lx = 4;
+                }
+                let bbox_x = min_lx;
+                let mask_w = ((max_lx - min_lx) + row_pad * 2).max(4) as usize;
+                let mask_h = (h.ceil() as i32 + row_pad * 2 + (8.0 * scale_factor) as i32).max(4) as usize;
+
+                // Pre-bake base (r=0) crisp 1-channel alpha mask!
+                let mut base_mask = vec![0u8; mask_w * mask_h];
+                for lt in &flat {
+                    let Some(g) = glyphs.get(&lt.ch) else { continue };
+                    let gx0 = row_pad + (lt.x.round() as i32 - bbox_x) + g.min_x;
+                    let gy0 = row_pad + (lt.y + ascent).round() as i32 + g.min_y;
+                    for gy in 0..g.height {
+                        let ly = gy0 + gy as i32;
+                        if ly < 0 || ly >= mask_h as i32 { continue; }
+                        let row_off = ly as usize * mask_w;
+                        let g_off = gy * g.width;
+                        for gx in 0..g.width {
+                            let ga = g.alpha[g_off + gx];
+                            if ga == 0 { continue; }
+                            let lx = gx0 + gx as i32;
+                            if lx < 0 || lx >= mask_w as i32 { continue; }
+                            let dst = &mut base_mask[row_off + lx as usize];
+                            let d = *dst as u32;
+                            let s = ga as u32;
+                            *dst = (s + ((d * (255 - s) + 128) >> 8)).min(255) as u8;
+                        }
+                    }
+                }
+
+                // Pre-bake quantized blur pyramid (0..=max_blur_r) — zero per-frame blur on inactive rows!
+                let mut blur_masks = Vec::with_capacity(max_blur_r + 1);
+                blur_masks.push(base_mask);
+                for r in 1..=max_blur_r {
+                    blur_masks.push(blur_alpha_1ch(&blur_masks[0], mask_w, mask_h, r));
+                }
+
                 rows_out.push(LayoutRow {
                     offset_top: cursor_y,
                     height: h,
@@ -449,74 +611,24 @@ fn layout_cues(
                     start_s: cue.start_s,
                     end_s: cue.end_s,
                     letters: flat,
+                    bbox_x,
+                    mask_w,
+                    mask_h,
+                    pad: row_pad,
+                    blur_masks,
                 });
                 cursor_y += h;
             }
         }
     }
 
-    rows_out
-}
-
-fn cache_glyph_for(font: &FontArc, px_size: f32, ch: char) -> Option<CachedGlyph> {
-    let scale = css_px_scale(font, px_size);
-    let glyph = font.glyph_id(ch).with_scale(scale);
-    let outlined = font.outline_glyph(glyph)?;
-    let bounds = outlined.px_bounds();
-    let w = bounds.width().ceil().max(1.0) as usize;
-    let h = bounds.height().ceil().max(1.0) as usize;
-    let mut alpha = vec![0u8; w * h];
-    outlined.draw(|x, y, v| {
-        let ix = x as usize;
-        let iy = y as usize;
-        if ix < w && iy < h {
-            alpha[iy * w + ix] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    });
-    Some(CachedGlyph {
-        width: w,
-        height: h,
-        min_x: bounds.min.x.floor() as i32,
-        min_y: bounds.min.y.floor() as i32,
-        alpha,
-    })
-}
-
-fn build_glyph_cache(rows: &[LayoutRow], font: &FontArc, px_size: f32) -> HashMap<char, CachedGlyph> {
-    let mut cache = HashMap::new();
-    for ch in "0123456789:".chars() {
-        if let Some(g) = cache_glyph_for(font, px_size, ch) {
-            cache.insert(ch, g);
-        }
-    }
-    for row in rows {
-        for lt in &row.letters {
-            if lt.ch != ' ' && !cache.contains_key(&lt.ch) {
-                if let Some(g) = cache_glyph_for(font, px_size, lt.ch) {
-                    cache.insert(lt.ch, g);
-                }
-            }
-        }
-    }
-    cache
+    (rows_out, glyphs)
 }
 
 // ============================================================================
-// Image & Blur Utilities (1:1 TesifyV2 LyricsBackground + Blur)
+// Quarter-Res Feathered 3-Orbit Background + Fast Integer Bilinear Upscale
 // ============================================================================
-fn blur_rgba(buf: &mut [u8], w: usize, h: usize, radius_px: f32) {
-    let r = radius_px.round() as usize;
-    if r == 0 || w < 2 || h < 2 {
-        return;
-    }
-    let mut tmp = vec![0u8; buf.len()];
-    for _ in 0..2 {
-        box_blur_h(buf, &mut tmp, w, h, r);
-        box_blur_v(&tmp, buf, w, h, r);
-    }
-}
-
-fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+fn box_blur_rgba_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
     let div = (2 * r + 1) as u32;
     let wm1 = w - 1;
     for y in 0..h {
@@ -549,7 +661,7 @@ fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
     }
 }
 
-fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+fn box_blur_rgba_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
     let div = (2 * r + 1) as u32;
     let hm1 = h - 1;
     for x in 0..w {
@@ -582,12 +694,9 @@ fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
 }
 
 struct CoverAssets {
-    /// Pre-saturated & feathered-blur square texture (padded with transparent border so blur fades smoothly to alpha=0, ZERO hard edges!)
     orbit_tex: Vec<u8>,
     orbit_size: usize,
-    /// Ratio of total padded texture size to inner cover content size (e.g. 256 / 160 = 1.6)
     orbit_pad_ratio: f32,
-    /// Crisp rounded square cover for the left column (if show_cover = true)
     card_rgba: Vec<u8>,
     card_size: usize,
 }
@@ -599,25 +708,17 @@ fn load_cover_assets(cover_path: Option<&str>, card_px: usize) -> Option<CoverAs
     }
     let img = image::open(path).ok()?.to_rgba8();
     let (iw, ih) = img.dimensions();
-    // Center-crop to square (`object-fit: cover`)
     let side = iw.min(ih);
-    let ox = (iw - side) / 2;
-    let oy = (ih - side) / 2;
-    let cropped = image::imageops::crop_imm(&img, ox, oy, side, side).to_image();
+    let cropped = image::imageops::crop_imm(&img, (iw - side) / 2, (ih - side) / 2, side, side).to_image();
 
-    // 1. Crisp card cover
-    let card_img = image::imageops::resize(
+    let card_rgba = image::imageops::resize(
         &cropped,
         card_px as u32,
         card_px as u32,
         image::imageops::FilterType::CatmullRom,
-    );
-    let card_rgba = card_img.into_raw();
+    )
+    .into_raw();
 
-    // 2. Exact TesifyV2 `.lyrics-background-orbit > img { filter: blur(60px) saturate(1.65); }`
-    // Place inner 160x160 saturated cover inside a 256x256 transparent-padded canvas
-    // and blur ALL 4 channels (RGBA) with 3-pass Gaussian blur so the outer boundary
-    // feathers seamlessly into transparency — ZERO hard diagonal rectangle cuts!
     let inner_size = 160usize;
     let pad = 48usize;
     let orbit_size = inner_size + pad * 2; // 256x256
@@ -636,7 +737,6 @@ fn load_cover_assets(cover_path: Option<&str>, card_px: usize) -> Option<CoverAs
             let r = inner_rgba[sidx] as f32;
             let g = inner_rgba[sidx + 1] as f32;
             let b = inner_rgba[sidx + 2] as f32;
-            // Exact CSS `saturate(1.65)`
             let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
             let didx = ((y + pad) * orbit_size + (x + pad)) * 4;
             orbit_tex[didx] = (lum + (r - lum) * 1.65).clamp(0.0, 255.0) as u8;
@@ -646,11 +746,10 @@ fn load_cover_assets(cover_path: Option<&str>, card_px: usize) -> Option<CoverAs
         }
     }
 
-    // 3-pass box blur (radius 18 on 160px inner ≈ exact CSS `blur(60px)` on 1080p!)
     let mut tmp = vec![0u8; orbit_tex.len()];
     for _ in 0..3 {
-        box_blur_h(&orbit_tex, &mut tmp, orbit_size, orbit_size, 18);
-        box_blur_v(&tmp, &mut orbit_tex, orbit_size, orbit_size, 18);
+        box_blur_rgba_h(&orbit_tex, &mut tmp, orbit_size, orbit_size, 18);
+        box_blur_rgba_v(&tmp, &mut orbit_tex, orbit_size, orbit_size, 18);
     }
 
     Some(CoverAssets {
@@ -662,63 +761,44 @@ fn load_cover_assets(cover_path: Option<&str>, card_px: usize) -> Option<CoverAs
     })
 }
 
-/// Exact TesifyV2 `.lyrics-background-base`
-fn build_tesify_base_bg(w: usize, h: usize, animated_bg: bool) -> Vec<u8> {
-    let mut frame = vec![0u8; w * h * 4];
-    if !animated_bg {
-        // Exact `.lyrics-page:not(:has(.lyrics-background)) { background: #121212; }`
-        for px in frame.chunks_exact_mut(4) {
-            px[0] = 0x12;
-            px[1] = 0x12;
-            px[2] = 0x12;
-            px[3] = 255;
-        }
-        return frame;
-    }
+fn build_tesify_base_bg_rgb(w: usize, h: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; w * h * 3];
     let fw = w as f32;
     let fh = h as f32;
     for y in 0..h {
         let fy = y as f32 / fh;
         for x in 0..w {
             let fx = x as f32 / fw;
-            // Base #26353b (38, 53, 59)
             let mut r = 38.0f32;
             let mut g = 53.0f32;
             let mut b = 59.0f32;
-
-            // radial-gradient(ellipse at 20% 30%, #52626f, transparent 65%)
             let d1 = (((fx - 0.20) / 0.65).powi(2) + ((fy - 0.30) / 0.65).powi(2)).sqrt();
             if d1 < 1.0 {
                 let a = 1.0 - d1;
-                r = r + (82.0 - r) * a;
-                g = g + (98.0 - g) * a;
-                b = b + (111.0 - b) * a;
+                r += (82.0 - r) * a;
+                g += (98.0 - g) * a;
+                b += (111.0 - b) * a;
             }
-            // radial-gradient(ellipse at 85% 80%, #345f63, transparent 70%)
             let d2 = (((fx - 0.85) / 0.70).powi(2) + ((fy - 0.80) / 0.70).powi(2)).sqrt();
             if d2 < 1.0 {
                 let a = 1.0 - d2;
-                r = r + (52.0 - r) * a;
-                g = g + (95.0 - g) * a;
-                b = b + (99.0 - b) * a;
+                r += (52.0 - r) * a;
+                g += (95.0 - g) * a;
+                b += (99.0 - b) * a;
             }
-
-            let idx = (y * w + x) * 4;
+            let idx = (y * w + x) * 3;
             frame[idx] = r.clamp(0.0, 255.0) as u8;
             frame[idx + 1] = g.clamp(0.0, 255.0) as u8;
             frame[idx + 2] = b.clamp(0.0, 255.0) as u8;
-            frame[idx + 3] = 255;
         }
     }
     frame
 }
 
-/// Exact TesifyV2 `.lyrics-background-shade`: alpha mask of `#07121a`
 fn build_tesify_shade_alpha(w: usize, h: usize) -> Vec<f32> {
     let mut alphas = vec![0.0f32; w * h];
     let fw = w as f32;
     let fh = h as f32;
-    // 110deg CSS gradient direction vector (sin 110°, -cos 110°)
     let rad = 110.0f32.to_radians();
     let dx = rad.sin();
     let dy = -rad.cos();
@@ -727,15 +807,12 @@ fn build_tesify_shade_alpha(w: usize, h: usize) -> Vec<f32> {
         for x in 0..w {
             let nx = (x as f32 / fw) - 0.5;
             let p1 = (nx * dx + ny * dy + 0.5).clamp(0.0, 1.0);
-            // #07121a5c (0.361) -> #07121a12 (0.071) at 60% -> #07121a2b (0.169)
             let a1 = if p1 < 0.6 {
                 0.361 + (0.071 - 0.361) * (p1 / 0.6)
             } else {
                 0.071 + (0.169 - 0.071) * ((p1 - 0.6) / 0.4)
             };
-            // linear-gradient(#07121a18 (0.094), #07121a50 (0.314))
             let a2 = 0.094 + (0.314 - 0.094) * (y as f32 / fh);
-            // Porter-Duff over of same color #07121a
             alphas[y * w + x] = a1 + a2 * (1.0 - a1);
         }
     }
@@ -758,10 +835,10 @@ enum BlendMode {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_orbit_layer(
-    frame: &mut [u8],
-    fw: usize,
-    fh: usize,
+fn draw_orbit_layer_rgb(
+    bg: &mut [u8],
+    bw_px: usize,
+    bh_px: usize,
     tex: &[u8],
     ts: usize,
     pad_ratio: f32,
@@ -776,34 +853,32 @@ fn draw_orbit_layer(
     opacity: f32,
     blend: BlendMode,
 ) {
-    let w_f = fw as f32;
-    let h_f = fh as f32;
+    let w_f = bw_px as f32;
+    let h_f = bh_px as f32;
     let bw = box_w_pct * w_f;
     let bh = box_h_pct * h_f;
     let cx = (box_left_pct * w_f) + bw * 0.5 + tx_pct * bw;
     let cy = (box_top_pct * h_f) + bh * 0.5 + ty_pct * bh;
-    // Scale by pad_ratio so inner 160x160 maps 1:1 to bw*bh and 48px blur halo feathers smoothly outside!
     let eff_bw = bw * pad_ratio;
     let eff_bh = bh * pad_ratio;
-    let eff_scale = scale * 1.15; // img has `transform: scale(1.15)`
-    let inv_s = 1.0 / eff_scale;
+    let inv_s = 1.0 / (scale * 1.15);
     let rad = -rot_deg.to_radians();
-    let cos_r = rad.cos();
-    let sin_r = rad.sin();
+    let cos_r = rad.cos() * inv_s;
+    let sin_r = rad.sin() * inv_s;
+    let inv_ebw = 1.0 / eff_bw;
+    let inv_ebh = 1.0 / eff_bh;
     let tsm1 = (ts - 1) as f32;
 
-    for y in 0..fh {
+    for y in 0..bh_px {
         let dy = y as f32 - cy;
-        for x in 0..fw {
+        let row_base = y * bw_px;
+        for x in 0..bw_px {
             let dx = x as f32 - cx;
-            let lx = (dx * cos_r - dy * sin_r) * inv_s;
-            let ly = (dx * sin_r + dy * cos_r) * inv_s;
-            let u = (lx / eff_bw) + 0.5;
-            let v = (ly / eff_bh) + 0.5;
+            let u = (dx * cos_r - dy * sin_r) * inv_ebw + 0.5;
+            let v = (dx * sin_r + dy * cos_r) * inv_ebh + 0.5;
             if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                 continue;
             }
-            // Bilinear sample premultiplied blurred texture (zero pixelation, smooth feathered edges!)
             let fx_t = u * tsm1;
             let fy_t = v * tsm1;
             let x0 = fx_t as usize;
@@ -826,25 +901,21 @@ fn draw_orbit_layer(
                 + tex[i10 + 3] as f32 * w10
                 + tex[i01 + 3] as f32 * w01
                 + tex[i11 + 3] as f32 * w11)
-                / 255.0;
+                * (1.0 / 255.0);
             if sa <= 0.002 {
                 continue;
             }
-            let pr = (tex[i00] as f32 * w00 + tex[i10] as f32 * w10 + tex[i01] as f32 * w01 + tex[i11] as f32 * w11) / 255.0;
-            let pg = (tex[i00 + 1] as f32 * w00 + tex[i10 + 1] as f32 * w10 + tex[i01 + 1] as f32 * w01 + tex[i11 + 1] as f32 * w11) / 255.0;
-            let pb = (tex[i00 + 2] as f32 * w00 + tex[i10 + 2] as f32 * w10 + tex[i01 + 2] as f32 * w01 + tex[i11 + 2] as f32 * w11) / 255.0;
-            // Unpremultiply for exact CSS mix-blend-mode math
-            let inv_sa = 1.0 / sa;
-            let sr = (pr * inv_sa).clamp(0.0, 1.0);
-            let sg = (pg * inv_sa).clamp(0.0, 1.0);
-            let sb = (pb * inv_sa).clamp(0.0, 1.0);
+            let inv_sa = 1.0 / (sa * 255.0);
+            let sr = ((tex[i00] as f32 * w00 + tex[i10] as f32 * w10 + tex[i01] as f32 * w01 + tex[i11] as f32 * w11) * inv_sa).clamp(0.0, 1.0);
+            let sg = ((tex[i00 + 1] as f32 * w00 + tex[i10 + 1] as f32 * w10 + tex[i01 + 1] as f32 * w01 + tex[i11 + 1] as f32 * w11) * inv_sa).clamp(0.0, 1.0);
+            let sb = ((tex[i00 + 2] as f32 * w00 + tex[i10 + 2] as f32 * w10 + tex[i01 + 2] as f32 * w01 + tex[i11 + 2] as f32 * w11) * inv_sa).clamp(0.0, 1.0);
 
-            let fidx = (y * fw + x) * 4;
-            let dr = frame[fidx] as f32 / 255.0;
-            let dg = frame[fidx + 1] as f32 / 255.0;
-            let db = frame[fidx + 2] as f32 / 255.0;
+            let fidx = (row_base + x) * 3;
+            let dr = bg[fidx] as f32 * (1.0 / 255.0);
+            let dg = bg[fidx + 1] as f32 * (1.0 / 255.0);
+            let db = bg[fidx + 2] as f32 * (1.0 / 255.0);
 
-            let (br, bg, bb) = match blend {
+            let (br, bgc, bb) = match blend {
                 BlendMode::Normal => (sr, sg, sb),
                 BlendMode::Screen => (
                     1.0 - (1.0 - dr) * (1.0 - sr),
@@ -864,68 +935,122 @@ fn draw_orbit_layer(
             };
 
             let eff_a = (opacity * sa).clamp(0.0, 1.0);
-            frame[fidx] = ((dr + (br - dr) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
-            frame[fidx + 1] = ((dg + (bg - dg) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
-            frame[fidx + 2] = ((db + (bb - db) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
+            bg[fidx] = ((dr + (br - dr) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
+            bg[fidx + 1] = ((dg + (bgc - dg) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
+            bg[fidx + 2] = ((db + (bb - db) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
         }
     }
 }
 
-fn render_tesify_background(
+/// Fast integer bilinear upscale of quarter-res `rgb24` background into full-res `rgb24` frame!
+fn upscale_rgb_bilinear(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
+    let x_step = (((sw - 1) as u64) << 16) / (dw.saturating_sub(1).max(1) as u64);
+    let y_step = (((sh - 1) as u64) << 16) / (dh.saturating_sub(1).max(1) as u64);
+
+    // Precompute X indices & weights for instant inner loop
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+    let mut fx = 0u64;
+    for _ in 0..dw {
+        let x0 = (fx >> 16) as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        let wx = ((fx & 0xFFFF) >> 8) as u32; // 0..255
+        x_lut.push((x0 * 3, x1 * 3, wx));
+        fx += x_step;
+    }
+
+    let mut fy = 0u64;
+    for y in 0..dh {
+        let y0 = (fy >> 16) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = ((fy & 0xFFFF) >> 8) as u32;
+        let inv_wy = 256 - wy;
+        let row0 = &src[y0 * sw * 3..(y0 + 1) * sw * 3];
+        let row1 = &src[y1 * sw * 3..(y1 + 1) * sw * 3];
+        let dst_row = &mut dst[y * dw * 3..(y + 1) * dw * 3];
+
+        for (x, &(i0, i1, wx)) in x_lut.iter().enumerate() {
+            let inv_wx = 256 - wx;
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+            let d = x * 3;
+            dst_row[d] = ((row0[i0] as u32 * w00 + row0[i1] as u32 * w10 + row1[i0] as u32 * w01 + row1[i1] as u32 * w11) >> 16) as u8;
+            dst_row[d + 1] = ((row0[i0 + 1] as u32 * w00 + row0[i1 + 1] as u32 * w10 + row1[i0 + 1] as u32 * w01 + row1[i1 + 1] as u32 * w11) >> 16) as u8;
+            dst_row[d + 2] = ((row0[i0 + 2] as u32 * w00 + row0[i1 + 2] as u32 * w10 + row1[i0 + 2] as u32 * w01 + row1[i1 + 2] as u32 * w11) >> 16) as u8;
+        }
+        fy += y_step;
+    }
+}
+
+fn render_tesify_background_into_rgb(
     t_s: f64,
     w: usize,
     h: usize,
-    base_bg: &[u8],
-    shade_alpha: &[f32],
+    bg_w: usize,
+    bg_h: usize,
+    base_bg_small: &[u8],
+    shade_small: &[f32],
     cover: Option<&CoverAssets>,
     animated_bg: bool,
-) -> Vec<u8> {
-    let mut frame = base_bg.to_vec();
+    out_rgb: &mut [u8],
+) {
     if !animated_bg {
-        return frame;
+        out_rgb.fill(0x12);
+        return;
     }
 
+    let mut small = base_bg_small.to_vec();
+
     if let Some(cov) = cover {
-        // Orbit 0: 24s alternate, drift-a (-6%,-5%,-14deg,1.1) -> (12%,8%,22deg,1.25), opacity 0.85
         let p0 = alternate_phase(t_s, 24.0, false) as f32;
-        draw_orbit_layer(
-            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
+        draw_orbit_layer_rgb(
+            &mut small, bg_w, bg_h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
             -0.15, -0.22, 1.15, 1.45,
             -0.06 + 0.18 * p0, -0.05 + 0.13 * p0, -14.0 + 36.0 * p0, 1.1 + 0.15 * p0,
             0.85, BlendMode::Normal,
         );
-        // Orbit 1: 29s alternate, drift-b (8%,8%,20deg,1.0) -> (-16%,-10%,-25deg,1.2), opacity 0.60, screen
         let p1 = alternate_phase(t_s, 29.0, false) as f32;
-        draw_orbit_layer(
-            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
+        draw_orbit_layer_rgb(
+            &mut small, bg_w, bg_h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
             0.30, -0.05, 0.90, 1.30,
             0.08 - 0.24 * p1, 0.08 - 0.18 * p1, 20.0 - 45.0 * p1, 1.0 + 0.20 * p1,
             0.60, BlendMode::Screen,
         );
-        // Orbit 2: 33s alternate-reverse, drift-a, opacity 0.55, soft-light
         let p2 = alternate_phase(t_s, 33.0, true) as f32;
-        draw_orbit_layer(
-            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
+        draw_orbit_layer_rgb(
+            &mut small, bg_w, bg_h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
             -0.30, 0.30, 0.95, 1.20,
             -0.06 + 0.18 * p2, -0.05 + 0.13 * p2, -14.0 + 36.0 * p2, 1.1 + 0.15 * p2,
             0.55, BlendMode::SoftLight,
         );
     }
 
-    // Apply `.lyrics-background-shade` (#07121a = 7, 18, 26)
-    for (i, px) in frame.chunks_exact_mut(4).enumerate() {
-        let a = shade_alpha[i];
+    // Apply shade at quarter-res (16x faster!)
+    for (i, px) in small.chunks_exact_mut(3).enumerate() {
+        let a = shade_small[i];
         let inv = 1.0 - a;
         px[0] = (7.0 * a + px[0] as f32 * inv).clamp(0.0, 255.0) as u8;
         px[1] = (18.0 * a + px[1] as f32 * inv).clamp(0.0, 255.0) as u8;
         px[2] = (26.0 * a + px[2] as f32 * inv).clamp(0.0, 255.0) as u8;
     }
 
-    frame
+    upscale_rgb_bilinear(&small, bg_w, bg_h, out_rgb, w, h);
 }
 
-#[inline]
-fn blend_premul_pixel(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
+// ============================================================================
+// Pre-Rendered Static Left Column Sprite (Cover + Shadow + Title + Artist)
+// ============================================================================
+struct StaticOverlay {
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    /// Premultiplied RGBA pixels
+    rgba: Vec<u8>,
+}
+
+fn blend_rgba_over_rgba(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
     let inv = 1.0 - sa;
     dst[0] = (sr + dst[0] as f32 * inv).min(255.0) as u8;
     dst[1] = (sg + dst[1] as f32 * inv).min(255.0) as u8;
@@ -933,81 +1058,10 @@ fn blend_premul_pixel(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
     dst[3] = ((sa + (dst[3] as f32 / 255.0) * inv) * 255.0).min(255.0) as u8;
 }
 
-/// Draw rounded square cover card with soft TesifyV2 drop shadow (`0 18px 55px #00000036`)
-fn draw_cover_card(
-    frame: &mut [u8],
-    fw: usize,
-    fh: usize,
-    card: &[u8],
-    cs: usize,
-    dest_x: i32,
-    dest_y: i32,
-    radius: f32,
-    scale_factor: f32,
-) {
-    // 1. Soft shadow
-    let sh_pad = (52.0 * scale_factor) as i32;
-    let sh_off_y = (18.0 * scale_factor) as i32;
-    let sh_w = cs as i32 + sh_pad * 2;
-    let sh_h = cs as i32 + sh_pad * 2;
-    for sy in 0..sh_h {
-        let fy = dest_y + sh_off_y - sh_pad + sy;
-        if fy < 0 || fy >= fh as i32 {
-            continue;
-        }
-        let dy = ((sy - sh_pad).max(0) - (cs as i32)).max(sh_pad - sy).max(0) as f32;
-        for sx in 0..sh_w {
-            let fx = dest_x - sh_pad + sx;
-            if fx < 0 || fx >= fw as i32 {
-                continue;
-            }
-            let dx = ((sx - sh_pad).max(0) - (cs as i32)).max(sh_pad - sx).max(0) as f32;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < sh_pad as f32 {
-                let fall = (1.0 - dist / sh_pad as f32).powi(2) * 0.22;
-                let fidx = (fy as usize * fw + fx as usize) * 4;
-                blend_premul_pixel(&mut frame[fidx..fidx + 4], 0.0, 0.0, 0.0, fall);
-            }
-        }
-    }
-
-    // 2. Rounded cover image
-    let csf = cs as f32;
-    for ly in 0..cs {
-        let fy = dest_y + ly as i32;
-        if fy < 0 || fy >= fh as i32 {
-            continue;
-        }
-        for lx in 0..cs {
-            let fx = dest_x + lx as i32;
-            if fx < 0 || fx >= fw as i32 {
-                continue;
-            }
-            // Signed distance to rounded rect for crisp anti-aliased corners
-            let px = lx as f32 + 0.5;
-            let py = ly as f32 + 0.5;
-            let qx = (px - csf * 0.5).abs() - (csf * 0.5 - radius);
-            let qy = (py - csf * 0.5).abs() - (csf * 0.5 - radius);
-            let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
-            let cov = (0.5 - dist).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
-            }
-            let cidx = (ly * cs + lx) * 4;
-            let fidx = (fy as usize * fw + fx as usize) * 4;
-            let r = card[cidx] as f32 * cov;
-            let g = card[cidx + 1] as f32 * cov;
-            let b = card[cidx + 2] as f32 * cov;
-            blend_premul_pixel(&mut frame[fidx..fidx + 4], r, g, b, cov);
-        }
-    }
-}
-
-/// Draw static wrapped text block (for Left-column Track Title & Artist)
-fn draw_static_text_block(
-    frame: &mut [u8],
-    fw: usize,
-    fh: usize,
+fn draw_static_text_into_rgba(
+    buf: &mut [u8],
+    bw: usize,
+    bh: usize,
     font: &FontArc,
     text: &str,
     px_size: f32,
@@ -1057,22 +1111,16 @@ fn draw_static_text_block(
                     let gy0 = (cy + ascent).round() as i32 + g.min_y;
                     for gy in 0..g.height {
                         let fy = gy0 + gy as i32;
-                        if fy < 0 || fy >= fh as i32 {
-                            continue;
-                        }
+                        if fy < 0 || fy >= bh as i32 { continue; }
                         for gx in 0..g.width {
                             let ga = g.alpha[gy * g.width + gx];
-                            if ga == 0 {
-                                continue;
-                            }
+                            if ga == 0 { continue; }
                             let fx = gx0 + gx as i32;
-                            if fx < 0 || fx >= fw as i32 {
-                                continue;
-                            }
+                            if fx < 0 || fx >= bw as i32 { continue; }
                             let a = (ga as f32 / 255.0) * opacity;
-                            let fidx = (fy as usize * fw + fx as usize) * 4;
-                            blend_premul_pixel(
-                                &mut frame[fidx..fidx + 4],
+                            let idx = (fy as usize * bw + fx as usize) * 4;
+                            blend_rgba_over_rgba(
+                                &mut buf[idx..idx + 4],
                                 rgb[0] as f32 * a,
                                 rgb[1] as f32 * a,
                                 rgb[2] as f32 * a,
@@ -1089,93 +1137,257 @@ fn draw_static_text_block(
     cy.round() as i32
 }
 
-/// Composite a scaled (0.965..1.0) & optionally blurred premultiplied row layer onto the frame!
 #[allow(clippy::too_many_arguments)]
-fn composite_scaled_layer(
-    frame: &mut [u8],
+fn bake_left_column_overlay(
     fw: usize,
     fh: usize,
-    layer: &[u8],
-    lw: usize,
-    lh: usize,
-    dest_x: f32,
-    dest_y: f32,
-    origin_x_in_layer: f32,
-    origin_y_in_layer: f32,
-    scale: f32,
-    opacity: f32,
-) {
-    if opacity <= 0.004 || scale <= 0.01 {
-        return;
-    }
-    let ox_screen = dest_x + origin_x_in_layer;
-    let oy_screen = dest_y + origin_y_in_layer;
-    let x_min = (ox_screen - origin_x_in_layer * scale).floor().max(0.0) as usize;
-    let x_max = (ox_screen + (lw as f32 - origin_x_in_layer) * scale).ceil().min(fw as f32) as usize;
-    let y_min = (oy_screen - origin_y_in_layer * scale).floor().max(0.0) as usize;
-    let y_max = (oy_screen + (lh as f32 - origin_y_in_layer) * scale).ceil().min(fh as f32) as usize;
+    left_col_x: f32,
+    left_col_w: f32,
+    cover: Option<&CoverAssets>,
+    bold_font: &FontArc,
+    med_font: &FontArc,
+    title: &str,
+    artist: &str,
+    scale_factor: f32,
+) -> StaticOverlay {
+    let card_size = cover.map(|c| c.card_size).unwrap_or((390.0 * scale_factor) as usize);
+    let title_px = (28.0 * scale_factor).max(10.0);
+    let artist_px = (17.0 * scale_factor).max(8.0);
+    let total_left_h = card_size as f32 + 26.0 * scale_factor + title_px * 1.5 + 8.0 * scale_factor + artist_px * 1.5;
+    let card_x = (left_col_x + (left_col_w - card_size as f32) * 0.5).round() as i32;
+    let card_y = (((fh as f32) - total_left_h) * 0.5).max(40.0 * scale_factor).round() as i32;
 
-    let inv_s = 1.0 / scale;
-    let lwm1 = (lw - 1) as f32;
-    let lhm1 = (lh - 1) as f32;
+    let sh_pad = (52.0 * scale_factor) as i32;
+    let sh_off_y = (18.0 * scale_factor) as i32;
 
-    for fy in y_min..y_max {
-        let sy = (fy as f32 - oy_screen) * inv_s + origin_y_in_layer;
-        if sy < 0.0 || sy >= lhm1 {
-            continue;
+    let ox = (card_x - sh_pad).max(0);
+    let oy = (card_y - sh_pad).max(0);
+    let ox_end = (card_x + card_size as i32 + sh_pad).min(fw as i32);
+    let oy_end = (card_y + card_size as i32 + sh_pad + (title_px * 4.5 + artist_px * 4.0) as i32).min(fh as i32);
+    let ow = (ox_end - ox).max(4) as usize;
+    let oh = (oy_end - oy).max(4) as usize;
+    let mut rgba = vec![0u8; ow * oh * 4];
+
+    let local_cx = card_x - ox;
+    let local_cy = card_y - oy;
+
+    if let Some(cov) = cover {
+        let cs = cov.card_size;
+        let sh_w = cs as i32 + sh_pad * 2;
+        let sh_h = cs as i32 + sh_pad * 2;
+        for sy in 0..sh_h {
+            let fy = local_cy + sh_off_y - sh_pad + sy;
+            if fy < 0 || fy >= oh as i32 { continue; }
+            let dy = ((sy - sh_pad).max(0) - (cs as i32)).max(sh_pad - sy).max(0) as f32;
+            for sx in 0..sh_w {
+                let fx = local_cx - sh_pad + sx;
+                if fx < 0 || fx >= ow as i32 { continue; }
+                let dx = ((sx - sh_pad).max(0) - (cs as i32)).max(sh_pad - sx).max(0) as f32;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < sh_pad as f32 {
+                    let fall = (1.0 - dist / sh_pad as f32).powi(2) * 0.22;
+                    let idx = (fy as usize * ow + fx as usize) * 4;
+                    blend_rgba_over_rgba(&mut rgba[idx..idx + 4], 0.0, 0.0, 0.0, fall);
+                }
+            }
         }
-        let y0 = sy as usize;
-        let wy = sy - y0 as f32;
-        let y1 = (y0 + 1).min(lh - 1);
 
-        for fx in x_min..x_max {
-            let sx = (fx as f32 - ox_screen) * inv_s + origin_x_in_layer;
-            if sx < 0.0 || sx >= lwm1 {
+        let radius = 12.0 * scale_factor;
+        let csf = cs as f32;
+        for ly in 0..cs {
+            let fy = local_cy + ly as i32;
+            if fy < 0 || fy >= oh as i32 { continue; }
+            for lx in 0..cs {
+                let fx = local_cx + lx as i32;
+                if fx < 0 || fx >= ow as i32 { continue; }
+                let px = lx as f32 + 0.5;
+                let py = ly as f32 + 0.5;
+                let qx = (px - csf * 0.5).abs() - (csf * 0.5 - radius);
+                let qy = (py - csf * 0.5).abs() - (csf * 0.5 - radius);
+                let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - radius;
+                let cov_a = (0.5 - dist).clamp(0.0, 1.0);
+                if cov_a <= 0.0 { continue; }
+                let cidx = (ly * cs + lx) * 4;
+                let oidx = (fy as usize * ow + fx as usize) * 4;
+                blend_rgba_over_rgba(
+                    &mut rgba[oidx..oidx + 4],
+                    cov.card_rgba[cidx] as f32 * cov_a,
+                    cov.card_rgba[cidx + 1] as f32 * cov_a,
+                    cov.card_rgba[cidx + 2] as f32 * cov_a,
+                    cov_a,
+                );
+            }
+        }
+    }
+
+    let title_y = local_cy + card_size as i32 + (26.0 * scale_factor).round() as i32;
+    let after_title = draw_static_text_into_rgba(
+        &mut rgba, ow, oh, bold_font, title, title_px, 1.35,
+        local_cx, title_y, card_size as f32, [0xf8, 0xf9, 0xf7], 1.0,
+    );
+    let artist_y = after_title + (8.0 * scale_factor).round() as i32;
+    draw_static_text_into_rgba(
+        &mut rgba, ow, oh, med_font, artist, artist_px, 1.5,
+        local_cx, artist_y, card_size as f32, [255, 255, 255], 0.63,
+    );
+
+    StaticOverlay { x: ox, y: oy, w: ow, h: oh, rgba }
+}
+
+/// Blit pre-rendered static RGBA overlay onto `rgb24` frame in ~0.1ms!
+fn blit_overlay_rgb(frame: &mut [u8], fw: usize, fh: usize, ov: &StaticOverlay) {
+    let y0 = 0.max(-ov.y) as usize;
+    let y1 = (ov.h as i32).min(fh as i32 - ov.y).max(0) as usize;
+    let x0 = 0.max(-ov.x) as usize;
+    let x1 = (ov.w as i32).min(fw as i32 - ov.x).max(0) as usize;
+
+    for ly in y0..y1 {
+        let fy = (ov.y + ly as i32) as usize;
+        let f_row = fy * fw * 3;
+        let o_row = ly * ov.w * 4;
+        for lx in x0..x1 {
+            let oidx = o_row + lx * 4;
+            let sa = ov.rgba[oidx + 3] as u32;
+            if sa == 0 {
                 continue;
             }
-            let x0 = sx as usize;
-            let wx = sx - x0 as f32;
-            let x1 = (x0 + 1).min(lw - 1);
-
-            let i00 = (y0 * lw + x0) * 4;
-            let i10 = (y0 * lw + x1) * 4;
-            let i01 = (y1 * lw + x0) * 4;
-            let i11 = (y1 * lw + x1) * 4;
-
-            let a00 = layer[i00 + 3] as f32;
-            let a10 = layer[i10 + 3] as f32;
-            let a01 = layer[i01 + 3] as f32;
-            let a11 = layer[i11 + 3] as f32;
-            if a00 == 0.0 && a10 == 0.0 && a01 == 0.0 && a11 == 0.0 {
-                continue;
+            let fidx = f_row + (ov.x + lx as i32) as usize * 3;
+            if sa == 255 {
+                frame[fidx] = ov.rgba[oidx];
+                frame[fidx + 1] = ov.rgba[oidx + 1];
+                frame[fidx + 2] = ov.rgba[oidx + 2];
+            } else {
+                let inv = 255 - sa;
+                frame[fidx] = (ov.rgba[oidx] as u32 + ((frame[fidx] as u32 * inv + 128) >> 8)).min(255) as u8;
+                frame[fidx + 1] = (ov.rgba[oidx + 1] as u32 + ((frame[fidx + 1] as u32 * inv + 128) >> 8)).min(255) as u8;
+                frame[fidx + 2] = (ov.rgba[oidx + 2] as u32 + ((frame[fidx + 2] as u32 * inv + 128) >> 8)).min(255) as u8;
             }
-
-            let w00 = (1.0 - wx) * (1.0 - wy);
-            let w10 = wx * (1.0 - wy);
-            let w01 = (1.0 - wx) * wy;
-            let w11 = wx * wy;
-
-            let sa = ((a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11) / 255.0) * opacity;
-            if sa <= 0.002 {
-                continue;
-            }
-            let sr = (layer[i00] as f32 * w00 + layer[i10] as f32 * w10 + layer[i01] as f32 * w01 + layer[i11] as f32 * w11) * opacity;
-            let sg = (layer[i00 + 1] as f32 * w00 + layer[i10 + 1] as f32 * w10 + layer[i01 + 1] as f32 * w01 + layer[i11 + 1] as f32 * w11) * opacity;
-            let sb = (layer[i00 + 2] as f32 * w00 + layer[i10 + 2] as f32 * w10 + layer[i01 + 2] as f32 * w01 + layer[i11 + 2] as f32 * w11) * opacity;
-
-            let fidx = (fy * fw + fx) * 4;
-            blend_premul_pixel(&mut frame[fidx..fidx + 4], sr, sg, sb, sa);
         }
     }
 }
 
+// ============================================================================
+// Ultra-Fast Pure-White 1-Channel Alpha Mask Blitter onto `rgb24`!
+// Since all lyrics text is pure white (255,255,255):
+//   out = dst + ((255 - dst) * eff_a + 128) >> 8
+// ============================================================================
+#[allow(clippy::too_many_arguments)]
+fn blit_white_alpha_rgb(
+    frame: &mut [u8],
+    fw: usize,
+    fh: usize,
+    mask: &[u8],
+    mw: usize,
+    mh: usize,
+    dest_x: f32,
+    dest_y: f32,
+    origin_x_in_mask: f32,
+    origin_y_in_mask: f32,
+    scale: f32,
+    opacity: f32,
+) {
+    let op256 = (opacity.clamp(0.0, 1.0) * 256.0).round() as u32;
+    if op256 == 0 || mw == 0 || mh == 0 {
+        return;
+    }
+
+    // Fast path: unscaled (active row, scale ≈ 1.0!) — zero bilinear overhead!
+    if (scale - 1.0).abs() < 0.002 {
+        let dx = dest_x.round() as i32;
+        let dy = dest_y.round() as i32;
+        let y0 = 0.max(-dy) as usize;
+        let y1 = (mh as i32).min(fh as i32 - dy).max(0) as usize;
+        let x0 = 0.max(-dx) as usize;
+        let x1 = (mw as i32).min(fw as i32 - dx).max(0) as usize;
+
+        for ly in y0..y1 {
+            let fy = (dy + ly as i32) as usize;
+            let f_row = fy * fw * 3;
+            let m_row = ly * mw;
+            for lx in x0..x1 {
+                let ma = mask[m_row + lx] as u32;
+                if ma == 0 {
+                    continue;
+                }
+                let a = (ma * op256) >> 8;
+                let fidx = f_row + (dx + lx as i32) as usize * 3;
+                let dr = frame[fidx] as u32;
+                let dg = frame[fidx + 1] as u32;
+                let db = frame[fidx + 2] as u32;
+                frame[fidx] = (dr + (((255 - dr) * a + 128) >> 8)) as u8;
+                frame[fidx + 1] = (dg + (((255 - dg) * a + 128) >> 8)) as u8;
+                frame[fidx + 2] = (db + (((255 - db) * a + 128) >> 8)) as u8;
+            }
+        }
+        return;
+    }
+
+    // Fixed-point 16.16 bilinear scaled path (inactive rows at scale 0.965..1.0)
+    let ox_screen = dest_x + origin_x_in_mask;
+    let oy_screen = dest_y + origin_y_in_mask;
+    let x_min = (ox_screen - origin_x_in_mask * scale).floor().max(0.0) as usize;
+    let x_max = (ox_screen + (mw as f32 - origin_x_in_mask) * scale).ceil().min(fw as f32) as usize;
+    let y_min = (oy_screen - origin_y_in_mask * scale).floor().max(0.0) as usize;
+    let y_max = (oy_screen + (mh as f32 - origin_y_in_mask) * scale).ceil().min(fh as f32) as usize;
+    if x_min >= x_max || y_min >= y_max {
+        return;
+    }
+
+    let inv_s = 1.0 / scale;
+    let mwm1 = (mw - 1) as i32;
+    let mhm1 = (mh - 1) as i32;
+    let step_fp = (inv_s * 65536.0) as i32;
+    let start_sx_fp = (((x_min as f32 - ox_screen) * inv_s + origin_x_in_mask) * 65536.0) as i32;
+    let mut sy_fp = (((y_min as f32 - oy_screen) * inv_s + origin_y_in_mask) * 65536.0) as i32;
+
+    for fy in y_min..y_max {
+        let y0 = sy_fp >> 16;
+        if y0 >= 0 && y0 < mhm1 {
+            let wy = ((sy_fp & 0xFFFF) >> 8) as u32;
+            let inv_wy = 256 - wy;
+            let r0 = &mask[y0 as usize * mw..(y0 as usize + 1) * mw];
+            let r1 = &mask[(y0 as usize + 1) * mw..(y0 as usize + 2) * mw];
+            let f_row = fy * fw * 3;
+            let mut sx_fp = start_sx_fp;
+
+            for fx in x_min..x_max {
+                let x0 = sx_fp >> 16;
+                if x0 >= 0 && x0 < mwm1 {
+                    let xu = x0 as usize;
+                    let a00 = r0[xu] as u32;
+                    let a10 = r0[xu + 1] as u32;
+                    let a01 = r1[xu] as u32;
+                    let a11 = r1[xu + 1] as u32;
+                    if (a00 | a10 | a01 | a11) != 0 {
+                        let wx = ((sx_fp & 0xFFFF) >> 8) as u32;
+                        let inv_wx = 256 - wx;
+                        let ma = (a00 * inv_wx * inv_wy + a10 * wx * inv_wy + a01 * inv_wx * wy + a11 * wx * wy) >> 16;
+                        let a = (ma * op256) >> 8;
+                        if a > 0 {
+                            let fidx = f_row + fx * 3;
+                            let dr = frame[fidx] as u32;
+                            let dg = frame[fidx + 1] as u32;
+                            let db = frame[fidx + 2] as u32;
+                            frame[fidx] = (dr + (((255 - dr) * a + 128) >> 8)) as u8;
+                            frame[fidx + 1] = (dg + (((255 - dg) * a + 128) >> 8)) as u8;
+                            frame[fidx + 2] = (db + (((255 - db) * a + 128) >> 8)) as u8;
+                        }
+                    }
+                }
+                sx_fp += step_fp;
+            }
+        }
+        sy_fp += step_fp;
+    }
+}
+
+#[inline]
 fn target_opacity(i: usize, active: isize, is_countdown: bool, cfg: &AnimationConfig) -> f32 {
     if is_countdown {
         return if i as isize == active { 1.0 } else { 0.0 };
     }
     if active < 0 {
-        let dist = i as f32;
-        return (cfg.upcoming_base_opacity - dist * 0.065).max(0.25);
+        return (cfg.upcoming_base_opacity - i as f32 * 0.065).max(0.25);
     }
     let dist = (i as isize - active).unsigned_abs() as f32;
     if i as isize == active {
@@ -1187,6 +1399,7 @@ fn target_opacity(i: usize, active: isize, is_countdown: bool, cfg: &AnimationCo
     }
 }
 
+#[inline]
 fn target_blur(i: usize, active: isize, is_countdown: bool, cfg: &AnimationConfig, scale_factor: f32) -> f32 {
     if is_countdown {
         return 0.0;
@@ -1200,64 +1413,44 @@ fn target_blur(i: usize, active: isize, is_countdown: bool, cfg: &AnimationConfi
     ((dist - 1.0).max(0.0) * step).min(cfg.max_line_blur_px) * scale_factor
 }
 
+#[inline]
 fn target_scale(i: usize, active: isize) -> f32 {
     if i as isize == active { 1.0 } else { 0.965 }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_frame(
+fn render_frame_rgb(
     t_s: f64,
     cfg: &AnimationConfig,
     cues: &[Cue],
     rows: &[LayoutRow],
     glyphs: &HashMap<char, CachedGlyph>,
     bold_font: &FontArc,
-    med_font: &FontArc,
-    base_bg: &[u8],
-    shade_alpha: &[f32],
+    bg_w: usize,
+    bg_h: usize,
+    base_bg_small: &[u8],
+    shade_small: &[f32],
     cover: Option<&CoverAssets>,
-    title: &str,
-    artist: &str,
+    left_overlay: Option<&StaticOverlay>,
     scale_factor: f32,
     px_size: f32,
     ascent: f32,
     lyrics_x: f32,
     lyrics_w: f32,
     resolved_align: &str,
-    left_col_x: f32,
-    left_col_w: f32,
 ) -> Vec<u8> {
     let w = cfg.width as usize;
     let h = cfg.height as usize;
+    let mut frame = vec![0u8; w * h * 3];
 
-    // 1. Exact TesifyV2 animated 3-orbit blurred cover background + shade
-    let mut frame = render_tesify_background(t_s, w, h, base_bg, shade_alpha, cover, cfg.animated_background);
+    // 1. Quarter-res 3-orbit live background + bilinear upscale to rgb24 (~0.8ms!)
+    render_tesify_background_into_rgb(
+        t_s, w, h, bg_w, bg_h, base_bg_small, shade_small, cover, cfg.animated_background, &mut frame,
+    );
 
-    // 2. Left column: Cover art + Title + Artist (when show_cover == true)
-    if cfg.show_cover {
-        let card_size = cover.map(|c| c.card_size).unwrap_or((390.0 * scale_factor) as usize);
-        let title_px = (28.0 * scale_factor).max(10.0);
-        let artist_px = (17.0 * scale_factor).max(8.0);
-        let total_left_h = card_size as f32 + 26.0 * scale_factor + title_px * 1.5 + 8.0 * scale_factor + artist_px * 1.5;
-        let card_x = (left_col_x + (left_col_w - card_size as f32) * 0.5).round() as i32;
-        let card_y = (((h as f32) - total_left_h) * 0.5).max(40.0 * scale_factor).round() as i32;
-
-        if let Some(cov) = cover {
-            draw_cover_card(
-                &mut frame, w, h, &cov.card_rgba, cov.card_size,
-                card_x, card_y, 12.0 * scale_factor, scale_factor,
-            );
-        }
-        let title_y = card_y + card_size as i32 + (26.0 * scale_factor).round() as i32;
-        let after_title = draw_static_text_block(
-            &mut frame, w, h, bold_font, title, title_px, 1.35,
-            card_x, title_y, card_size as f32, [0xf8, 0xf9, 0xf7], 1.0,
-        );
-        let artist_y = after_title + (8.0 * scale_factor).round() as i32;
-        draw_static_text_block(
-            &mut frame, w, h, med_font, artist, artist_px, 1.5,
-            card_x, artist_y, card_size as f32, [255, 255, 255], 0.63,
-        );
+    // 2. Pre-baked static left column (Cover + Drop Shadow + Title + Artist) (~0.1ms!)
+    if let Some(ov) = left_overlay {
+        blit_overlay_rgb(&mut frame, w, h, ov);
     }
 
     if rows.is_empty() {
@@ -1266,12 +1459,11 @@ fn render_frame(
 
     let time_s = t_s - (cfg.offset_ms as f64 / 1000.0);
     let active = active_cue_at(cues, time_s);
-    let anchor_y = (h as f32) * 0.32; // Exact TesifyV2 `view.clientHeight * 0.32`!
+    let anchor_y = (h as f32) * 0.32;
     let trans_s = (cfg.row_transition_ms.max(120.0) as f64) / 1000.0;
     let stagger_ms = cfg.row_stagger_ms.max(0.0) as f64;
     let mode = cfg.animation_mode.as_str();
 
-    // Precompute exact TesifyV2 CSS transition progress for opacity (400ms ease), blur (500ms ease), scale (500ms --ease-out)
     let since_active_change = if active >= 0 {
         (time_s - cues[active as usize].start_s).max(0.0)
     } else {
@@ -1290,16 +1482,11 @@ fn render_frame(
 
     let start_i = (active - 6).max(0) as usize;
     let end_i = ((active + 10).max(8) as usize).min(rows.len());
-
-    // Initial offset when active == 0 (or -1): row 0 sits at 32% anchor
     let base_offset = -(rows[0].offset_top - anchor_y);
 
     for i in start_i..end_i {
         let row = &rows[i];
 
-        // Exact TesifyV2 staggered row movement:
-        // Each transition s (1..N) shifts target offset by -(rows[s].offset_top - rows[s-1].offset_top)
-        // with delay = min(5, max(0, i - s)) * 45ms over 640ms cubic-bezier(0.32, 0.72, 0, 1)!
         let mut row_translate_y = base_offset;
         for s in 1..rows.len() {
             let delta = -(rows[s].offset_top - rows[s - 1].offset_top);
@@ -1320,11 +1507,9 @@ fn render_frame(
             continue;
         }
 
-        // Smooth CSS-transitioned opacity, blur, and scale (exact TesifyV2!)
         let op0 = target_opacity(i, prev_active, row.is_countdown, cfg);
         let op1 = target_opacity(i, active, row.is_countdown, cfg);
         let row_opacity = op0 + (op1 - op0) * p_op;
-
         if row_opacity <= 0.005 {
             continue;
         }
@@ -1340,11 +1525,7 @@ fn render_frame(
         let is_active = i as isize == active;
         let is_past = (i as isize) < active;
 
-        let pad = (row_blur.ceil() as i32 * 2 + (14.0 * scale_factor) as i32).max(16);
-        let lw = (lyrics_w.ceil() as i32 + pad * 2).max(4) as usize;
-        let lh = (row.height.ceil() as i32 + pad * 2 + (12.0 * scale_factor) as i32).max(4) as usize;
-        let mut layer = vec![0u8; lw * lh * 4];
-
+        // Countdown cue
         if row.is_countdown {
             let rem = if is_active {
                 (row.end_s - time_s).ceil().max(0.0) as i64
@@ -1361,136 +1542,158 @@ fn render_frame(
                 "right" => (lyrics_w - rw).max(0.0),
                 _ => 0.0,
             };
+            let pad = row.pad;
+            let mw = (rw.ceil() as i32 + pad * 2).max(4) as usize;
+            let mh = (row.height.ceil() as i32 + pad * 2).max(4) as usize;
+            let mut mask = vec![0u8; mw * mh];
+            let x_start = cx;
             let pad_v = 13.0 * scale_factor;
             for ch in label.chars() {
                 if let Some(g) = glyphs.get(&ch) {
-                    let gx0 = pad + cx.round() as i32 + g.min_x;
+                    let gx0 = pad + (cx - x_start).round() as i32 + g.min_x;
                     let gy0 = pad + (pad_v + ascent).round() as i32 + g.min_y;
                     for gy in 0..g.height {
                         let ly = gy0 + gy as i32;
-                        if ly < 0 || ly >= lh as i32 { continue; }
+                        if ly < 0 || ly >= mh as i32 { continue; }
                         for gx in 0..g.width {
                             let ga = g.alpha[gy * g.width + gx];
                             if ga == 0 { continue; }
                             let lx = gx0 + gx as i32;
-                            if lx < 0 || lx >= lw as i32 { continue; }
-                            let a = ga as f32 / 255.0;
-                            let idx = (ly as usize * lw + lx as usize) * 4;
-                            blend_premul_pixel(&mut layer[idx..idx + 4], 255.0 * a, 255.0 * a, 255.0 * a, a);
+                            if lx < 0 || lx >= mw as i32 { continue; }
+                            mask[ly as usize * mw + lx as usize] = ga;
                         }
                     }
                 }
                 cx += scaled_f.h_advance(bold_font.glyph_id(ch));
             }
-        } else {
-            // Track singing words for exact TesifyV2 glow (`0 0 16px #ffffff4a`) & lift (`-1px` scaled)
-            let mut has_singing = false;
-            let mut glow_layer = if is_active && mode != "line" {
-                Some(vec![0u8; lw * lh * 4])
+            blit_white_alpha_rgb(
+                &mut frame, w, h, &mask, mw, mh,
+                lyrics_x + x_start - pad as f32, screen_y - pad as f32,
+                pad as f32 + rw * origin_ratio_x, pad as f32 + row.height * 0.5,
+                row_scale, row_opacity,
+            );
+            continue;
+        }
+
+        if row.blur_masks.is_empty() {
+            continue;
+        }
+
+        let origin_x_in_mask = (lyrics_w * origin_ratio_x) - row.bbox_x as f32 + row.pad as f32;
+        let origin_y_in_mask = row.pad as f32 + row.height * 0.5;
+        let dest_x = lyrics_x + row.bbox_x as f32 - row.pad as f32;
+        let dest_y = screen_y - row.pad as f32;
+
+        // FAST PATH for ALL inactive rows (or line-mode active row):
+        // Uses pre-baked 1-channel blur pyramid -> ZERO glyph rasterization, ZERO blur per frame!
+        if !is_active || mode == "line" {
+            let eff_opacity = if is_past || mode == "line" {
+                row_opacity
             } else {
-                None
+                row_opacity * 0.55
+            };
+            let blur_idx = (row_blur.round() as usize).min(row.blur_masks.len() - 1);
+            blit_white_alpha_rgb(
+                &mut frame, w, h, &row.blur_masks[blur_idx], row.mask_w, row.mask_h,
+                dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
+                row_scale, eff_opacity,
+            );
+            continue;
+        }
+
+        // ACTIVE ROW in "letter" / "word" mode: dynamic 1-channel alpha painting!
+        let mw = row.mask_w;
+        let mh = row.mask_h;
+        let mut mask = vec![0u8; mw * mh];
+        let mut glow_mask = vec![0u8; mw * mh];
+        let mut has_singing = false;
+
+        for lt in &row.letters {
+            let Some(g) = glyphs.get(&lt.ch) else { continue };
+            let word_span = (lt.word_end_s - lt.word_start_s).max(0.001);
+            let w_prog = ((time_s - lt.word_start_s) / word_span).clamp(0.0, 1.0);
+            let is_singing = time_s >= lt.word_start_s && time_s < lt.word_end_s;
+
+            let letter_alpha: f32 = if mode == "word" {
+                if time_s >= lt.word_start_s {
+                    let wp = CubicBezier::EASE_OUT.eval(((time_s - lt.word_start_s) / 0.14).clamp(0.0, 1.0)) as f32;
+                    0.29 + 0.71 * wp
+                } else {
+                    0.29
+                }
+            } else {
+                let count = lt.word_letter_count as f64;
+                let lit_pos = if time_s < lt.word_start_s {
+                    0.0
+                } else {
+                    w_prog * count + 0.35
+                };
+                let t_lit = (lit_pos - lt.letter_idx as f64).clamp(0.0, 1.0) as f32;
+                let smooth = t_lit * t_lit * (3.0 - 2.0 * t_lit);
+                0.29 + 0.71 * smooth
             };
 
-            for lt in &row.letters {
-                let Some(g) = glyphs.get(&lt.ch) else {
-                    continue;
-                };
+            let lift_y = if is_singing {
+                let lp = CubicBezier::EASE_OUT.eval(((time_s - lt.word_start_s) / 0.30).clamp(0.0, 1.0)) as f32;
+                -1.8 * scale_factor * lp
+            } else {
+                0.0
+            };
 
-                // Exact TesifyV2 word & letter progress!
-                let word_span = (lt.word_end_s - lt.word_start_s).max(0.001);
-                let w_prog = ((time_s - lt.word_start_s) / word_span).clamp(0.0, 1.0);
-                let is_singing = is_active && time_s >= lt.word_start_s && time_s < lt.word_end_s;
-
-                // Unsung word color in TesifyV2: `#ffffff4a` (alpha ≈ 0.29)
-                // Lit color: `white` (alpha = 1.0)
-                let letter_alpha: f32 = if mode == "line" || is_past {
-                    1.0
-                } else if !is_active {
-                    // Inactive upcoming line: TesifyV2 uses `#ffffff4a` inside `.lyrics-word`
-                    // combined with row opacity OR solid white in line mode; keep subtle uniform #ffffffa6
-                    0.55
-                } else if mode == "word" {
-                    if time_s >= lt.word_start_s {
-                        // Smooth 140ms word fill entrance
-                        let wp = CubicBezier::EASE_OUT.eval(((time_s - lt.word_start_s) / 0.14).clamp(0.0, 1.0)) as f32;
-                        0.29 + 0.71 * wp
-                    } else {
-                        0.29
-                    }
-                } else {
-                    // "letter" — exact TesifyV2 letter sweep across the full word delta!
-                    // Smooth sub-letter feather so each letter flows continuously from 0.29 -> 1.0!
-                    let count = lt.word_letter_count as f64;
-                    let lit_pos = if time_s < lt.word_start_s {
-                        0.0
-                    } else {
-                        w_prog * count + 0.35
-                    };
-                    let t_lit = (lit_pos - lt.letter_idx as f64).clamp(0.0, 1.0) as f32;
-                    let smooth = t_lit * t_lit * (3.0 - 2.0 * t_lit);
-                    0.29 + 0.71 * smooth
-                };
-
-                // Exact TesifyV2 singing word lift: `translateY(-1px)` (`300ms --ease-out`)
-                let lift_y = if is_singing && mode != "line" {
-                    let lp = CubicBezier::EASE_OUT.eval(((time_s - lt.word_start_s) / 0.30).clamp(0.0, 1.0)) as f32;
-                    -1.8 * scale_factor * lp
-                } else {
-                    0.0
-                };
-
-                let gx0 = pad + lt.x.round() as i32 + g.min_x;
-                let gy0 = pad + (lt.y + ascent + lift_y).round() as i32 + g.min_y;
-
-                for gy in 0..g.height {
-                    let ly = gy0 + gy as i32;
-                    if ly < 0 || ly >= lh as i32 { continue; }
-                    for gx in 0..g.width {
-                        let ga = g.alpha[gy * g.width + gx];
-                        if ga == 0 { continue; }
-                        let lx = gx0 + gx as i32;
-                        if lx < 0 || lx >= lw as i32 { continue; }
-                        let a = (ga as f32 / 255.0) * letter_alpha;
-                        let idx = (ly as usize * lw + lx as usize) * 4;
-                        blend_premul_pixel(&mut layer[idx..idx + 4], 255.0 * a, 255.0 * a, 255.0 * a, a);
-
-                        if is_singing && letter_alpha > 0.45 {
-                            if let Some(ref mut gl) = glow_layer {
-                                has_singing = true;
-                                let ga_f = (ga as f32 / 255.0) * letter_alpha;
-                                blend_premul_pixel(&mut gl[idx..idx + 4], 255.0 * ga_f, 255.0 * ga_f, 255.0 * ga_f, ga_f);
-                            }
-                        }
-                    }
-                }
+            let la256 = (letter_alpha * 256.0).round() as u32;
+            let gx0 = row.pad + (lt.x.round() as i32 - row.bbox_x) + g.min_x;
+            let gy0 = row.pad + (lt.y + ascent + lift_y).round() as i32 + g.min_y;
+            let add_glow = is_singing && letter_alpha > 0.45;
+            if add_glow {
+                has_singing = true;
             }
 
-            // Composite singing word halo (`text-shadow: 0 0 16px #ffffff4a`)
-            if has_singing {
-                if let Some(mut gl) = glow_layer {
-                    blur_rgba(&mut gl, lw, lh, (7.0 * scale_factor).max(2.0));
-                    composite_scaled_layer(
-                        &mut frame, w, h, &gl, lw, lh,
-                        lyrics_x - pad as f32, screen_y - pad as f32,
-                        pad as f32 + lyrics_w * origin_ratio_x,
-                        pad as f32 + row.height * 0.5,
-                        row_scale, row_opacity * 0.34,
-                    );
+            for gy in 0..g.height {
+                let ly = gy0 + gy as i32;
+                if ly < 0 || ly >= mh as i32 { continue; }
+                let m_row = ly as usize * mw;
+                let g_row = gy * g.width;
+                for gx in 0..g.width {
+                    let ga = g.alpha[g_row + gx] as u32;
+                    if ga == 0 { continue; }
+                    let lx = gx0 + gx as i32;
+                    if lx < 0 || lx >= mw as i32 { continue; }
+                    let s = (ga * la256) >> 8;
+                    let idx = m_row + lx as usize;
+                    let d = mask[idx] as u32;
+                    mask[idx] = (s + ((d * (255 - s) + 128) >> 8)).min(255) as u8;
+                    if add_glow {
+                        let gd = glow_mask[idx] as u32;
+                        glow_mask[idx] = (s + ((gd * (255 - s) + 128) >> 8)).min(255) as u8;
+                    }
                 }
             }
         }
 
-        if row_blur >= 0.45 {
-            blur_rgba(&mut layer, lw, lh, row_blur);
+        if has_singing {
+            let gr = (7.0 * scale_factor).round().max(2.0) as usize;
+            let blurred_glow = blur_alpha_1ch(&glow_mask, mw, mh, gr);
+            blit_white_alpha_rgb(
+                &mut frame, w, h, &blurred_glow, mw, mh,
+                dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
+                row_scale, row_opacity * 0.34,
+            );
         }
 
-        composite_scaled_layer(
-            &mut frame, w, h, &layer, lw, lh,
-            lyrics_x - pad as f32, screen_y - pad as f32,
-            pad as f32 + lyrics_w * origin_ratio_x,
-            pad as f32 + row.height * 0.5,
-            row_scale, row_opacity,
-        );
+        if row_blur >= 0.6 {
+            let blurred = blur_alpha_1ch(&mask, mw, mh, row_blur.round() as usize);
+            blit_white_alpha_rgb(
+                &mut frame, w, h, &blurred, mw, mh,
+                dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
+                row_scale, row_opacity,
+            );
+        } else {
+            blit_white_alpha_rgb(
+                &mut frame, w, h, &mask, mw, mh,
+                dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
+                row_scale, row_opacity,
+            );
+        }
     }
 
     frame
@@ -1509,7 +1712,7 @@ pub fn render_video_blocking<F>(
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<String, String>
 where
-    F: Fn(RenderProgressEvent),
+    F: Fn(RenderProgressEvent) + Sync + Send,
 {
     if lines.is_empty() {
         return Err("Нет строк текста для рендера".to_string());
@@ -1521,7 +1724,6 @@ where
 
     let (bold_font, med_font) = load_fonts(&config.font_family);
 
-    // Exact TesifyV2 grid layout math
     let (left_col_x, left_col_w, lyrics_x, lyrics_w, resolved_align) = if config.show_cover && w >= h {
         let pad_x = ((w as f32) * 0.05).clamp(30.0 * scale_factor, 88.0 * scale_factor);
         let gap = ((w as f32) * 0.06).clamp(30.0 * scale_factor, 100.0 * scale_factor);
@@ -1537,21 +1739,29 @@ where
         (0.0, 0.0, lx, max_c, align)
     };
 
-    // Exact TesifyV2 font size: `clamp(23px, 2.8vw, 42px) * (textScale / 100)` scaled to 1080p!
     let base_px = ((w as f32) * 0.028).clamp(23.0 * scale_factor, 44.0 * scale_factor);
     let px_size = (base_px * (config.text_scale / 100.0)).max(16.0);
     let scaled_font = bold_font.as_scaled(css_px_scale(&bold_font, px_size));
     let line_height = px_size * 1.4;
     let font_h = scaled_font.ascent() - scaled_font.descent();
-    // Exact CSS half-leading vertical baseline inside `line-height: 1.4`!
     let ascent = (line_height - font_h) * 0.5 + scaled_font.ascent();
 
     let offset_s = config.offset_ms as f64 / 1000.0;
     let cues = build_lyric_cues(lines, offset_s);
     let pad_v = 13.0 * scale_factor;
     let top_pad = 64.0 * scale_factor;
-    let rows = layout_cues(&cues, &bold_font, px_size, lyrics_w, resolved_align, pad_v, top_pad);
-    let glyphs = build_glyph_cache(&rows, &bold_font, px_size);
+    let (rows, glyphs) = layout_and_bake_rows(
+        &cues,
+        &bold_font,
+        px_size,
+        ascent,
+        lyrics_w,
+        resolved_align,
+        pad_v,
+        top_pad,
+        config.max_line_blur_px * scale_factor,
+        scale_factor,
+    );
 
     let max_cover_h = ((h as f32) - 285.0 * scale_factor).max(72.0 * scale_factor);
     let card_px = ((390.0 * (config.cover_scale / 100.0) * scale_factor)
@@ -1560,13 +1770,21 @@ where
         .clamp(72.0, 560.0) as usize;
     let cover = load_cover_assets(cover_path, card_px);
 
-    let base_bg = build_tesify_base_bg(w, h, config.animated_background);
-    let shade_alpha = build_tesify_shade_alpha(w, h);
+    let left_overlay = if config.show_cover && w >= h {
+        Some(bake_left_column_overlay(
+            w, h, left_col_x, left_col_w, cover.as_ref(), &bold_font, &med_font, title, artist, scale_factor,
+        ))
+    } else {
+        None
+    };
 
-    let last_end_sec = cues
-        .last()
-        .map(|c| c.end_s + 2.5)
-        .unwrap_or(30.0);
+    // Quarter-res background grids (16x faster, visually identical for 60px blurred background!)
+    let bg_w = (w / 4).max(160);
+    let bg_h = (h / 4).max(90);
+    let base_bg_small = build_tesify_base_bg_rgb(bg_w, bg_h);
+    let shade_small = build_tesify_shade_alpha(bg_w, bg_h);
+
+    let last_end_sec = cues.last().map(|c| c.end_s + 2.5).unwrap_or(30.0);
     let start_sec = config.start_sec.unwrap_or(0.0).max(0.0);
     let end_sec = config
         .end_sec
@@ -1580,6 +1798,8 @@ where
         let _ = std::fs::create_dir_all(parent);
     }
 
+    let encoder = detect_video_encoder();
+
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args([
         "-y",
@@ -1588,7 +1808,7 @@ where
         "-vcodec",
         "rawvideo",
         "-pix_fmt",
-        "rgba",
+        "rgb24",
         "-s",
         &format!("{}x{}", config.width, config.height),
         "-r",
@@ -1613,18 +1833,46 @@ where
         ffmpeg.args(["-map", "0:v:0"]);
     }
 
-    ffmpeg.args([
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-preset",
-        "fast",
-        "-crf",
-        "18",
-        "-movflags",
-        "+faststart",
-    ]);
+    match encoder {
+        VideoEncoder::Nvenc => {
+            ffmpeg.args([
+                "-c:v", "h264_nvenc",
+                "-preset", "p4",
+                "-rc", "vbr",
+                "-cq", "19",
+                "-b:v", "0",
+                "-pix_fmt", "yuv420p",
+            ]);
+        }
+        VideoEncoder::Amf => {
+            ffmpeg.args([
+                "-c:v", "h264_amf",
+                "-quality", "speed",
+                "-rc", "cqp",
+                "-qp_i", "19",
+                "-qp_p", "19",
+                "-pix_fmt", "yuv420p",
+            ]);
+        }
+        VideoEncoder::Qsv => {
+            ffmpeg.args([
+                "-c:v", "h264_qsv",
+                "-preset", "veryfast",
+                "-global_quality", "19",
+                "-pix_fmt", "yuv420p",
+            ]);
+        }
+        VideoEncoder::X264 => {
+            ffmpeg.args([
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "19",
+                "-pix_fmt", "yuv420p",
+            ]);
+        }
+    }
+
+    ffmpeg.args(["-movflags", "+faststart"]);
 
     if use_audio {
         ffmpeg.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
@@ -1645,18 +1893,36 @@ where
         .spawn()
         .map_err(|e| format!("Не удалось запустить ffmpeg (проверьте PATH): {e}"))?;
 
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| "Не удалось открыть stdin ffmpeg".to_string())?;
 
+    // Dedicated piped writer thread so Rayon renders continuously without I/O stalls!
+    let (tx, rx) = sync_channel::<Vec<Vec<u8>>>(3);
+    let writer_handle = std::thread::spawn(move || -> Result<(), String> {
+        let mut writer = BufWriter::with_capacity(8 * 1024 * 1024, stdin);
+        while let Ok(batch) = rx.recv() {
+            for frame_buf in batch {
+                writer
+                    .write_all(&frame_buf)
+                    .map_err(|e| format!("Ошибка записи кадра в ffmpeg: {e}"))?;
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Ошибка flush stdin ffmpeg: {e}"))?;
+        Ok(())
+    });
+
     let started = Instant::now();
-    let batch_size: u32 = 16;
+    let batch_size: u32 = 32;
     let mut rendered: u32 = 0;
 
     while rendered < total_frames {
         if cancel_flag.load(Ordering::Relaxed) {
-            drop(stdin);
+            drop(tx);
+            let _ = writer_handle.join();
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(output_path);
@@ -1677,36 +1943,32 @@ where
             .into_par_iter()
             .map(|f| {
                 let t_s = start_sec + (f as f64) / (fps as f64);
-                render_frame(
+                render_frame_rgb(
                     t_s,
                     config,
                     &cues,
                     &rows,
                     &glyphs,
                     &bold_font,
-                    &med_font,
-                    &base_bg,
-                    &shade_alpha,
+                    bg_w,
+                    bg_h,
+                    &base_bg_small,
+                    &shade_small,
                     cover.as_ref(),
-                    title,
-                    artist,
+                    left_overlay.as_ref(),
                     scale_factor,
                     px_size,
                     ascent,
                     lyrics_x,
                     lyrics_w,
                     resolved_align,
-                    left_col_x,
-                    left_col_w,
                 )
             })
             .collect();
 
-        for buf in frames {
-            if let Err(e) = stdin.write_all(&buf) {
-                let _ = child.kill();
-                return Err(format!("Ошибка записи кадра в ffmpeg: {e}"));
-            }
+        if tx.send(frames).is_err() {
+            let _ = child.kill();
+            break;
         }
 
         rendered = end_batch;
@@ -1725,7 +1987,12 @@ where
         });
     }
 
-    drop(stdin);
+    drop(tx);
+    let write_res = writer_handle
+        .join()
+        .map_err(|_| "Паника потока записи ffmpeg".to_string())?;
+    write_res?;
+
     on_progress(RenderProgressEvent {
         frame: total_frames,
         total_frames,
