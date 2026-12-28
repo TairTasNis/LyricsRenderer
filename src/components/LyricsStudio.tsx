@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { save } from '@tauri-apps/plugin-dialog';
 import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener';
 import {
   ArrowLeft,
+  Check,
   Film,
   FolderOpen,
   Loader2,
@@ -13,17 +14,21 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Square,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_ANIMATION_CONFIG,
   type AnimationConfig,
+  type AudioSearchCandidate,
   type AudioTrackInfo,
   type LyricLine,
   type ProviderResult,
   type RenderProgressEvent,
+  type ResolvedTrackLink,
 } from '../types';
 import { buildTranscription } from '../utils/translit';
 
@@ -470,6 +475,18 @@ const QUALITY_TIERS = [
 
 const FPS_OPTIONS = [30, 60, 120] as const;
 
+function isTrackUrlInput(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return false;
+  return (
+    /^spotify:track:[A-Za-z0-9]{22}/i.test(s) ||
+    /^https?:\/\/(?:open|play)\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:embed\/)?track\/[A-Za-z0-9]{22}/i.test(s) ||
+    /^https?:\/\/(?:spotify\.link|spoti\.fi|spotify\.app\.link)\/\S+/i.test(s) ||
+    /^https?:\/\/(?:music\.|(?:www|m)\.)?youtube\.com\/(?:watch\?[^\s]*v=|shorts\/|embed\/|live\/)/i.test(s) ||
+    /^https?:\/\/(?:www\.)?youtu\.be\/[A-Za-z0-9_-]{11}/i.test(s)
+  );
+}
+
 type SettingsTab = 'motion' | 'style' | 'export';
 
 export function LyricsStudio({
@@ -488,6 +505,22 @@ export function LyricsStudio({
   const [audioLoading, setAudioLoading] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Manual audio track picker (opened silently by clicking the YT Music status badge)
+  const [audioOverride, setAudioOverride] = useState<{
+    videoId: string | null;
+    coverUrl: string | null;
+  }>({
+    videoId: preferredVideoId ?? null,
+    coverUrl: preferredCoverUrl ?? null,
+  });
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState('');
+  const [pickerSource, setPickerSource] = useState<'youtube_music' | 'youtube'>('youtube_music');
+  const [pickerLoading, setPickerLoading] = useState(false);
+  const [pickerError, setPickerError] = useState<string | null>(null);
+  const [pickerResults, setPickerResults] = useState<AudioSearchCandidate[]>([]);
+  const pickerReqRef = useRef(0);
 
   // Loaded cover image + pre-blurred orbit proxy canvas for buttery 60fps preview!
   const coverImgRef = useRef<HTMLImageElement | null>(null);
@@ -532,18 +565,27 @@ export function LyricsStudio({
   const totalDurRef = useRef(totalDurationSec);
   totalDurRef.current = totalDurationSec;
 
-  const loadAudio = async (): Promise<AudioTrackInfo | null> => {
+  const loadAudio = async (override?: {
+    title?: string;
+    artist?: string;
+    durationSec?: number | null;
+    videoId?: string | null;
+    coverUrl?: string | null;
+  }): Promise<AudioTrackInfo | null> => {
     setAudioLoading(true);
     setAudioError(null);
+    const useVideoId = override && 'videoId' in override ? override.videoId ?? null : audioOverride.videoId;
+    const useCoverUrl = override && 'coverUrl' in override ? override.coverUrl ?? null : audioOverride.coverUrl;
     try {
       const info = await invoke<AudioTrackInfo>('load_yt_audio', {
-        title,
-        artist,
-        durationSec: durationSec ?? null,
-        preferredVideoId: preferredVideoId ?? null,
-        preferredCoverUrl: preferredCoverUrl ?? null,
+        title: override?.title ?? title,
+        artist: override?.artist ?? artist,
+        durationSec: override && 'durationSec' in override ? override.durationSec ?? null : durationSec ?? null,
+        preferredVideoId: useVideoId,
+        preferredCoverUrl: useCoverUrl,
       });
       setAudioInfo(info);
+      setAudioOverride({ videoId: info.videoId, coverUrl: useCoverUrl });
       return info;
     } catch (err) {
       setAudioError(err instanceof Error ? err.message : String(err));
@@ -554,9 +596,113 @@ export function LyricsStudio({
   };
 
   useEffect(() => {
-    loadAudio();
+    setAudioOverride({
+      videoId: preferredVideoId ?? null,
+      coverUrl: preferredCoverUrl ?? null,
+    });
+    loadAudio({
+      videoId: preferredVideoId ?? null,
+      coverUrl: preferredCoverUrl ?? null,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [title, artist, durationSec, preferredVideoId, preferredCoverUrl]);
+
+  const runPickerSearch = async (q: string, src: 'youtube_music' | 'youtube') => {
+    const trimmed = q.trim();
+    if (!trimmed) return;
+    const myId = ++pickerReqRef.current;
+    setPickerLoading(true);
+    setPickerError(null);
+    try {
+      const items = await invoke<AudioSearchCandidate[]>('search_yt_tracks', {
+        query: trimmed,
+        source: src,
+      });
+      if (myId !== pickerReqRef.current) return;
+      setPickerResults(items);
+      if (items.length === 0) {
+        setPickerError('Ничего не найдено. Попробуйте другой запрос или вставьте ссылку.');
+      }
+    } catch (err) {
+      if (myId !== pickerReqRef.current) return;
+      setPickerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (myId === pickerReqRef.current) setPickerLoading(false);
+    }
+  };
+
+  const applyPickerLink = async (rawUrl: string) => {
+    const myId = ++pickerReqRef.current;
+    setPickerLoading(true);
+    setPickerError(null);
+    try {
+      const resolved = await invoke<ResolvedTrackLink>('resolve_track_link', { url: rawUrl.trim() });
+      if (myId !== pickerReqRef.current) return;
+      setPickerOpen(false);
+      await loadAudio({
+        title: resolved.title,
+        artist: resolved.artist,
+        durationSec: resolved.durationSec ?? null,
+        videoId: resolved.youtubeVideoId ?? null,
+        coverUrl: resolved.coverUrl ?? null,
+      });
+    } catch (err) {
+      if (myId !== pickerReqRef.current) return;
+      setPickerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (myId === pickerReqRef.current) setPickerLoading(false);
+    }
+  };
+
+  const openAudioPicker = () => {
+    const defaultQ = `${artist} ${title}`.trim();
+    setPickerQuery(defaultQ);
+    setPickerError(null);
+    setPickerOpen(true);
+    if (defaultQ) {
+      runPickerSearch(defaultQ, pickerSource);
+    }
+  };
+
+  const handlePickerSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = pickerQuery.trim();
+    if (!trimmed || pickerLoading) return;
+    if (isTrackUrlInput(trimmed)) {
+      await applyPickerLink(trimmed);
+      return;
+    }
+    await runPickerSearch(trimmed, pickerSource);
+  };
+
+  const handlePickerPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData.getData('text').trim();
+    if (isTrackUrlInput(pasted)) {
+      e.preventDefault();
+      setPickerQuery(pasted);
+      applyPickerLink(pasted);
+    }
+  };
+
+  const handlePickCandidate = async (cand: AudioSearchCandidate) => {
+    setPickerOpen(false);
+    await loadAudio({
+      title: cand.title || title,
+      artist: cand.artist || artist,
+      durationSec: cand.durationSec ? Math.round(cand.durationSec) : durationSec ?? null,
+      videoId: cand.videoId,
+      coverUrl: cand.thumbnailUrl ?? null,
+    });
+  };
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPickerOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pickerOpen]);
 
   // Load cover image + build padded feathered-blur orbit texture (exact TesifyV2 blur(60px) saturate(1.65)!)
   // Drawing inner 160x160 centered inside a 256x256 transparent canvas eliminates ALL sharp diagonal edges!
@@ -1524,8 +1670,8 @@ export function LyricsStudio({
         title: title || null,
         artist: artist || null,
         durationSec: durationSec ?? null,
-        preferredVideoId: preferredVideoId ?? null,
-        preferredCoverUrl: preferredCoverUrl ?? null,
+        preferredVideoId: audioOverride.videoId ?? null,
+        preferredCoverUrl: audioOverride.coverUrl ?? null,
         outputPath: chosenPath,
       });
     } catch (err) {
@@ -1560,17 +1706,17 @@ export function LyricsStudio({
 
         <div className="studio-audio-status">
           {audioLoading ? (
-            <span className="badge plain">
+            <span className="badge plain" onClick={openAudioPicker}>
               <Loader2 size={12} className="spinner" />
               Загрузка YT Music...
             </span>
           ) : audioInfo ? (
-            <span className="badge word">
+            <span className="badge word" onClick={openAudioPicker}>
               <Music2 size={12} />
               YT Music · {formatClock(audioInfo.durationSec)}
             </span>
           ) : (
-            <button type="button" className="pill-btn" onClick={loadAudio} title={audioError ?? ''}>
+            <button type="button" className="pill-btn" onClick={openAudioPicker}>
               <RefreshCw size={13} />
               Загрузить YT Music
             </button>
@@ -2063,6 +2209,120 @@ export function LyricsStudio({
           </div>
         </aside>
       </div>
+
+      {pickerOpen && (
+        <div className="audio-modal-backdrop" onClick={() => setPickerOpen(false)}>
+          <div className="audio-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="audio-modal-head">
+              <span className="audio-modal-title">Выбрать аудио</span>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setPickerOpen(false)}
+                aria-label="Закрыть"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <form className="audio-modal-search" onSubmit={handlePickerSubmit}>
+              <div className="audio-modal-input-wrap">
+                <Search size={15} className="search-icon" />
+                <input
+                  type="text"
+                  className="audio-modal-input"
+                  value={pickerQuery}
+                  onChange={(e) => setPickerQuery(e.target.value)}
+                  onPaste={handlePickerPaste}
+                  placeholder="Поиск или ссылка Spotify / YouTube..."
+                  autoFocus
+                />
+                {pickerQuery && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => setPickerQuery('')}
+                    aria-label="Очистить"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+              <button type="submit" className="submit-btn" disabled={!pickerQuery.trim() || pickerLoading}>
+                {pickerLoading ? <Loader2 size={14} className="spinner" /> : 'Найти'}
+              </button>
+            </form>
+
+            <div className="segmented full">
+              <button
+                type="button"
+                className={pickerSource === 'youtube_music' ? 'active' : ''}
+                onClick={() => {
+                  setPickerSource('youtube_music');
+                  if (pickerQuery.trim() && !isTrackUrlInput(pickerQuery)) {
+                    runPickerSearch(pickerQuery, 'youtube_music');
+                  }
+                }}
+              >
+                YouTube Music
+              </button>
+              <button
+                type="button"
+                className={pickerSource === 'youtube' ? 'active' : ''}
+                onClick={() => {
+                  setPickerSource('youtube');
+                  if (pickerQuery.trim() && !isTrackUrlInput(pickerQuery)) {
+                    runPickerSearch(pickerQuery, 'youtube');
+                  }
+                }}
+              >
+                YouTube
+              </button>
+            </div>
+
+            {pickerError && <div className="studio-note error">{pickerError}</div>}
+
+            <div className="audio-modal-results">
+              {pickerLoading && pickerResults.length === 0 ? (
+                <div className="audio-modal-empty">
+                  <Loader2 size={16} className="spinner" />
+                  <span>Поиск...</span>
+                </div>
+              ) : (
+                pickerResults.map((cand) => {
+                  const isCurrent = audioInfo?.videoId === cand.videoId;
+                  return (
+                    <button
+                      key={cand.videoId}
+                      type="button"
+                      className={`audio-result-row ${isCurrent ? 'current' : ''}`}
+                      onClick={() => handlePickCandidate(cand)}
+                    >
+                      {cand.thumbnailUrl ? (
+                        <img src={cand.thumbnailUrl} alt="" className="audio-result-thumb" />
+                      ) : (
+                        <div className="audio-result-thumb placeholder">
+                          <Music2 size={15} />
+                        </div>
+                      )}
+                      <div className="audio-result-info">
+                        <span className="audio-result-title">{cand.title}</span>
+                        <span className="audio-result-sub">{cand.artist || 'YouTube'}</span>
+                      </div>
+                      <div className="audio-result-right">
+                        {cand.durationSec ? (
+                          <span className="audio-result-dur">{formatClock(cand.durationSec)}</span>
+                        ) : null}
+                        {isCurrent && <Check size={14} className="audio-result-check" />}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

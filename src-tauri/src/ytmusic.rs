@@ -42,15 +42,18 @@ pub struct AudioTrackInfo {
     pub source_kind: String, // "youtube_music" | "youtube"
 }
 
-#[derive(Debug, Clone)]
-struct Candidate {
-    video_id: String,
-    title: String,
-    artist: String,
-    duration_sec: Option<f64>,
-    thumbnail_url: Option<String>,
-    source_kind: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSearchCandidate {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_sec: Option<f64>,
+    pub thumbnail_url: Option<String>,
+    pub source_kind: String,
 }
+
+type Candidate = AudioSearchCandidate;
 
 #[derive(Clone)]
 pub struct LocalMediaServer {
@@ -420,6 +423,126 @@ async fn search_ytdlp_fallback(query: &str) -> Vec<Candidate> {
         });
     }
     out
+}
+
+fn collect_yt_videos(val: &Value, out: &mut Vec<Candidate>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(id) = vr.get("videoId").and_then(|v| v.as_str()).filter(|s| s.len() == 11) {
+                    if !out.iter().any(|c| c.video_id == id) {
+                        let title = vr
+                            .pointer("/title/runs/0/text")
+                            .or_else(|| vr.pointer("/title/simpleText"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let artist = vr
+                            .pointer("/ownerText/runs/0/text")
+                            .or_else(|| vr.pointer("/longBylineText/runs/0/text"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let duration_sec = vr
+                            .pointer("/lengthText/simpleText")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_dur_str);
+                        let thumbnail_url = vr
+                            .pointer("/thumbnail/thumbnails")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(|u| u.as_str())
+                            .map(|s| s.to_string());
+                        if !title.is_empty() {
+                            out.push(Candidate {
+                                video_id: id.to_string(),
+                                title,
+                                artist,
+                                duration_sec,
+                                thumbnail_url,
+                                source_kind: "youtube".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                if out.len() >= 12 {
+                    return;
+                }
+                collect_yt_videos(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if out.len() >= 12 {
+                    return;
+                }
+                collect_yt_videos(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn search_youtube_innertube(query: &str) -> Vec<Candidate> {
+    let payload = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250310.01.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "query": query
+    });
+
+    let Ok(resp) = YTM_CLIENT
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .json(&payload)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_yt_videos(&val, &mut out);
+    out
+}
+
+pub async fn search_audio_candidates(query: &str, source: &str) -> Vec<AudioSearchCandidate> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut results = if source == "youtube" {
+        let mut yt = search_youtube_innertube(q).await;
+        if yt.is_empty() {
+            yt = search_ytdlp_fallback(q).await;
+        }
+        yt
+    } else {
+        let mut ytm = search_ytm_innertube(q).await;
+        if ytm.is_empty() {
+            ytm = search_youtube_innertube(q).await;
+        }
+        if ytm.is_empty() {
+            ytm = search_ytdlp_fallback(q).await;
+        }
+        ytm
+    };
+    results.truncate(10);
+    results
 }
 
 fn pick_best_candidate(candidates: &[Candidate], target_duration_sec: Option<i64>) -> Option<Candidate> {

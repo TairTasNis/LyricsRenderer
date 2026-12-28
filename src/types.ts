@@ -75,6 +75,15 @@ export interface AudioTrackInfo {
   sourceKind: string;
 }
 
+export interface AudioSearchCandidate {
+  videoId: string;
+  title: string;
+  artist: string;
+  durationSec?: number | null;
+  thumbnailUrl?: string | null;
+  sourceKind: string;
+}
+
 export interface ResolvedTrackLink {
   provider: 'spotify' | 'youtube_music' | 'youtube' | string;
   title: string;

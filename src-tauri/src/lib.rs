@@ -14,7 +14,10 @@ use link_resolver::{resolve_track_link as resolve_track_link_impl, ResolvedTrack
 use lyrics::repository::search_all_lyrics;
 use lyrics::types::{LyricLine, SearchLyricsResponse};
 use renderer::{render_video_blocking, AnimationConfig};
-use ytmusic::{load_youtube_music_audio_with_hints, AudioTrackInfo, LocalMediaServer};
+use ytmusic::{
+    load_youtube_music_audio_with_hints, search_audio_candidates, AudioSearchCandidate,
+    AudioTrackInfo, LocalMediaServer,
+};
 
 pub struct AppState {
     pub media_server: LocalMediaServer,
@@ -46,6 +49,15 @@ async fn search_lyrics(
 #[tauri::command]
 async fn resolve_track_link(url: String) -> Result<ResolvedTrackLink, String> {
     resolve_track_link_impl(&url).await
+}
+
+#[tauri::command]
+async fn search_yt_tracks(
+    query: String,
+    source: Option<String>,
+) -> Result<Vec<AudioSearchCandidate>, String> {
+    let src = source.as_deref().unwrap_or("youtube_music");
+    Ok(search_audio_candidates(&query, src).await)
 }
 
 #[tauri::command]
@@ -206,6 +218,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             search_lyrics,
             resolve_track_link,
+            search_yt_tracks,
             load_yt_audio,
             get_default_output_path,
             render_lyrics_video,
