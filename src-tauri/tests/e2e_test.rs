@@ -51,6 +51,7 @@ async fn test_full_rust_pipeline() {
         text_align: "auto".to_string(),
         show_cover: true,
         animated_background: true,
+        split_bg_vocals: true,
         row_transition_ms: 640.0,
         row_stagger_ms: 45.0,
         max_line_blur_px: 2.5,

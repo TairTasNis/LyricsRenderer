@@ -440,26 +440,44 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
             continue;
         };
         let duration = item.get("duration").and_then(|v| v.as_i64());
-        let runs: Vec<TimedRun> = item
-            .get("syllabus")
-            .and_then(|v| v.as_array())
-            .map(|syls| {
-                syls.iter()
-                    .filter_map(|s| {
-                        let t = s.get("time")?.as_i64()?;
-                        let text = s.get("text")?.as_str()?.to_string();
-                        let d = s.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
-                        Some(TimedRun {
-                            start_ms: t,
-                            end_ms: t + d,
-                            text,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut main_runs: Vec<TimedRun> = Vec::new();
+        let mut bg_runs: Vec<TimedRun> = Vec::new();
+        if let Some(syls) = item.get("syllabus").and_then(|v| v.as_array()) {
+            for s in syls {
+                let Some(t) = s.get("time").and_then(|v| v.as_i64()) else { continue };
+                let Some(text) = s.get("text").and_then(|v| v.as_str()) else { continue };
+                let d = s.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+                let is_bg = s
+                    .get("isBackground")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let run = TimedRun {
+                    start_ms: t,
+                    end_ms: t + d,
+                    text: text.to_string(),
+                };
+                if is_bg {
+                    bg_runs.push(run);
+                } else {
+                    main_runs.push(run);
+                }
+            }
+        }
 
-        let words = words_from_runs(&runs);
+        let words = words_from_runs(&main_runs);
+        let bg_words = words_from_runs(&bg_runs);
+        let background = if !bg_words.is_empty() {
+            Some(Box::new(LyricLine {
+                time_ms: bg_words[0].start_ms,
+                end_ms: bg_words.last().map(|w| w.end_ms),
+                text: bg_words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "),
+                words: bg_words,
+                background: None,
+                alignment: None,
+            }))
+        } else {
+            None
+        };
         let is_end = item
             .get("element")
             .map(|el| {
@@ -479,7 +497,16 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                 end_ms: words.last().map(|w| w.end_ms),
                 text: words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "),
                 words,
-                background: None,
+                background,
+                alignment: Some(alignment),
+            });
+        } else if let Some(bg_line) = background {
+            lines.push(LyricLine {
+                time_ms: time.min(bg_line.time_ms),
+                end_ms: bg_line.end_ms,
+                text: format!("({})", bg_line.text),
+                words: Vec::new(),
+                background: Some(bg_line),
                 alignment: Some(alignment),
             });
         } else if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {

@@ -91,6 +91,7 @@ interface Cue {
   isCountdown: boolean;
   text: string;
   words: CueWord[];
+  bgWords: CueWord[];
 }
 
 interface LayoutLetter {
@@ -101,6 +102,7 @@ interface LayoutLetter {
   wordLetterCount: number;
   wordStartS: number;
   wordEndS: number;
+  isBg: boolean;
 }
 
 interface LayoutRow {
@@ -118,6 +120,8 @@ interface LayoutCache {
   scaleFactor: number;
   pxSize: number;
   fontStr: string;
+  bgPxSize: number;
+  bgFontStr: string;
   leftColX: number;
   leftColW: number;
   lyricsX: number;
@@ -127,57 +131,208 @@ interface LayoutCache {
   rows: LayoutRow[];
 }
 
-function buildLyricCues(lines: LyricLine[], offsetS: number): Cue[] {
-  const cues: Cue[] = [];
-  let sungUntil = -offsetS;
-
-  for (let idx = 0; idx < lines.length; idx++) {
-    const line = lines[idx];
-    const startS = line.timeMs / 1000;
-    if (startS - sungUntil > 5) {
-      cues.push({ startS: sungUntil, endS: startS, isCountdown: true, text: '', words: [] });
-    }
-    const nextStartS = lines[idx + 1] ? lines[idx + 1].timeMs / 1000 : startS + 4;
-    const explicitEndS = line.endMs && line.endMs > line.timeMs ? line.endMs / 1000 : null;
-    const endS = explicitEndS ?? Math.min(nextStartS, startS + 4);
-
-    const words: CueWord[] = [];
-    if (line.words.length > 0) {
-      for (let wi = 0; wi < line.words.length; wi++) {
-        const w = line.words[wi];
-        const ws = w.startMs / 1000;
-        const wExpEnd = w.endMs / 1000;
-        const nextWs = line.words[wi + 1] ? line.words[wi + 1].startMs / 1000 : null;
-        let we: number;
-        if (nextWs !== null) {
-          const delta = Math.max(0.05, nextWs - ws);
+function buildLineWords(line: LyricLine, nextStartS: number): CueWord[] {
+  const startS = line.timeMs / 1000;
+  const words: CueWord[] = [];
+  if (line.words.length > 0) {
+    for (let wi = 0; wi < line.words.length; wi++) {
+      const w = line.words[wi];
+      const ws = w.startMs / 1000;
+      const wExpEnd = w.endMs / 1000;
+      const nextWs = line.words[wi + 1] ? line.words[wi + 1].startMs / 1000 : null;
+      let we: number;
+      if (nextWs !== null) {
+        if (nextWs > ws + 0.04 && (wExpEnd <= ws + 0.06 || nextWs >= wExpEnd - 0.02)) {
+          const delta = nextWs - ws;
           if (delta <= 3.2) we = ws + delta;
           else if (wExpEnd > ws + 0.05) we = wExpEnd;
           else we = ws + 1.5;
         } else if (wExpEnd > ws + 0.06) {
           we = wExpEnd;
         } else {
-          we = ws + Math.max(0.18, Math.min(2.6, nextStartS - ws));
+          we = ws + 0.5;
         }
-        words.push({ text: w.text, startS: ws, endS: Math.max(we, ws + 0.04) });
+      } else if (wExpEnd > ws + 0.06) {
+        we = wExpEnd;
+      } else {
+        we = ws + Math.max(0.18, Math.min(2.6, nextStartS - ws));
       }
+      words.push({ text: w.text, startS: ws, endS: Math.max(we, ws + 0.04) });
+    }
+  } else {
+    const explicitEndS = line.endMs && line.endMs > line.timeMs ? line.endMs / 1000 : null;
+    const spanEnd = explicitEndS ?? nextStartS;
+    const span = Math.max(0.3, spanEnd - startS) * 0.92;
+    const rawWords = line.text.trim().split(/\s+/).filter(Boolean);
+    const totalChars = Math.max(1, rawWords.reduce((s, w) => s + [...w].length, 0));
+    let cursor = 0;
+    for (const rw of rawWords) {
+      const len = Math.max(1, [...rw].length);
+      const ws = startS + (span * cursor) / totalChars;
+      const we = startS + (span * (cursor + len)) / totalChars;
+      words.push({ text: rw, startS: ws, endS: Math.max(we, ws + 0.04) });
+      cursor += len;
+    }
+  }
+  return words;
+}
+
+const isOpenParen = (c: string) => c === '(' || c === '（';
+const isCloseParen = (c: string) => c === ')' || c === '）';
+const isOrphanPunct = (s: string) => s.length > 0 && /^[,.;:!?—–-]+$/.test(s);
+
+function stripOuterParensFromBg(bgWords: CueWord[]): CueWord[] {
+  if (bgWords.length === 0) return bgWords;
+  const firstChars = [...bgWords[0].text];
+  const lastChars = [...bgWords[bgWords.length - 1].text];
+  if (
+    firstChars.length > 0 &&
+    lastChars.length > 0 &&
+    isOpenParen(firstChars[0]) &&
+    isCloseParen(lastChars[lastChars.length - 1])
+  ) {
+    const out = bgWords.map((w) => ({ ...w }));
+    out[0].text = [...out[0].text].slice(1).join('').trimStart();
+    const lc = [...out[out.length - 1].text];
+    out[out.length - 1].text = lc.slice(0, -1).join('').trimEnd();
+    return out.filter((w) => w.text.trim().length > 0);
+  }
+  return bgWords;
+}
+
+function splitParenthesizedWords(words: CueWord[]): { main: CueWord[]; bg: CueWord[] } {
+  if (words.length === 0) return { main: words, bg: [] };
+  const wordChars = words.map((w) => [...w.text]);
+  const totalChars = wordChars.reduce((s, v) => s + v.length, 0);
+  const inBg = new Uint8Array(totalChars);
+  const outerParen = new Uint8Array(totalChars);
+  const stack: number[] = [];
+  let flatIdx = 0;
+  let anyBg = false;
+
+  for (const chars of wordChars) {
+    for (const ch of chars) {
+      if (isOpenParen(ch)) {
+        stack.push(flatIdx);
+      } else if (isCloseParen(ch)) {
+        const openIdx = stack.pop();
+        if (openIdx !== undefined && stack.length === 0 && flatIdx > openIdx + 1) {
+          outerParen[openIdx] = 1;
+          outerParen[flatIdx] = 1;
+          for (let k = openIdx + 1; k < flatIdx; k++) inBg[k] = 1;
+          anyBg = true;
+        }
+      }
+      flatIdx++;
+    }
+  }
+
+  if (!anyBg) return { main: words, bg: [] };
+
+  const mainOut: CueWord[] = [];
+  const bgOut: CueWord[] = [];
+  let cursor = 0;
+
+  for (let wi = 0; wi < words.length; wi++) {
+    const w = words[wi];
+    const chars = wordChars[wi];
+    const runs: Array<{ bg: boolean; text: string }> = [];
+
+    for (let ci = 0; ci < chars.length; ci++) {
+      const gidx = cursor + ci;
+      if (outerParen[gidx]) continue;
+      const bg = inBg[gidx] === 1;
+      const last = runs[runs.length - 1];
+      if (last && last.bg === bg) {
+        last.text += chars[ci];
+      } else {
+        runs.push({ bg, text: chars[ci] });
+      }
+    }
+    cursor += chars.length;
+
+    if (runs.length === 2 && runs[0].bg && !runs[1].bg && isOrphanPunct(runs[1].text.trim())) {
+      runs[0].text += runs.pop()!.text;
+    }
+
+    const cleaned = runs
+      .map((r) => ({ bg: r.bg, text: r.text.trim() }))
+      .filter((r) => r.text.length > 0);
+
+    if (cleaned.length === 0) continue;
+    if (cleaned.length === 1) {
+      const cw: CueWord = { text: cleaned[0].text, startS: w.startS, endS: w.endS };
+      if (cleaned[0].bg) bgOut.push(cw);
+      else mainOut.push(cw);
     } else {
-      const span = Math.max(0.3, nextStartS - startS) * 0.92;
-      const rawWords = line.text.trim().split(/\s+/).filter(Boolean);
-      const totalChars = Math.max(1, rawWords.reduce((s, w) => s + [...w].length, 0));
-      let cursor = 0;
-      for (const rw of rawWords) {
-        const len = Math.max(1, [...rw].length);
-        const ws = startS + (span * cursor) / totalChars;
-        const we = startS + (span * (cursor + len)) / totalChars;
-        words.push({ text: rw, startS: ws, endS: Math.max(we, ws + 0.04) });
-        cursor += len;
+      const span = Math.max(0.04, w.endS - w.startS);
+      const sumLen = Math.max(1, cleaned.reduce((s, r) => s + [...r.text].length, 0));
+      let acc = 0;
+      for (const r of cleaned) {
+        const len = Math.max(1, [...r.text].length);
+        const rs = w.startS + (span * acc) / sumLen;
+        const re = w.startS + (span * (acc + len)) / sumLen;
+        const cw: CueWord = { text: r.text, startS: rs, endS: Math.max(re, rs + 0.04) };
+        if (r.bg) bgOut.push(cw);
+        else mainOut.push(cw);
+        acc += len;
+      }
+    }
+  }
+
+  if (bgOut.length === 0) return { main: words, bg: [] };
+  return { main: mainOut, bg: bgOut };
+}
+
+function buildLyricCues(lines: LyricLine[], offsetS: number, splitBgVocals: boolean): Cue[] {
+  const cues: Cue[] = [];
+  let sungUntil = -offsetS;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const startS = line.timeMs / 1000;
+    const nextStartS = lines[idx + 1] ? lines[idx + 1].timeMs / 1000 : startS + 4;
+    const explicitEndS = line.endMs && line.endMs > line.timeMs ? line.endMs / 1000 : null;
+    const baseEndS = explicitEndS ?? Math.min(nextStartS, startS + 4);
+
+    const rawWords = buildLineWords(line, nextStartS);
+    let mainWords = rawWords;
+    let bgWords: CueWord[] = [];
+
+    if (splitBgVocals) {
+      const split = splitParenthesizedWords(rawWords);
+      mainWords = split.main;
+      bgWords = split.bg;
+      if (line.background) {
+        const structBg = stripOuterParensFromBg(buildLineWords(line.background, nextStartS));
+        bgWords = [...bgWords, ...structBg];
+      }
+      bgWords.sort((a, b) => a.startS - b.startS);
+    }
+
+    // Merge overlapping all-parenthesized / bg-only line directly onto the previous main vocal cue
+    if (splitBgVocals && mainWords.length === 0 && bgWords.length > 0 && cues.length > 0) {
+      const prev = cues[cues.length - 1];
+      if (!prev.isCountdown && prev.words.length > 0 && startS >= prev.startS - 0.15 && startS < prev.endS - 0.05) {
+        const bgEnd = bgWords[bgWords.length - 1].endS;
+        prev.bgWords = [...prev.bgWords, ...bgWords].sort((a, b) => a.startS - b.startS);
+        prev.endS = Math.max(prev.endS, baseEndS, bgEnd);
+        sungUntil = Math.max(sungUntil, prev.endS);
+        continue;
       }
     }
 
-    const lastWordEnd = words.length ? words[words.length - 1].endS : endS;
-    sungUntil = Math.max(sungUntil, lastWordEnd);
-    cues.push({ startS, endS, isCountdown: false, text: line.text, words });
+    if (mainWords.length === 0 && bgWords.length === 0) continue;
+
+    if (startS - sungUntil > 5) {
+      cues.push({ startS: sungUntil, endS: startS, isCountdown: true, text: '', words: [], bgWords: [] });
+    }
+
+    const lastMainEnd = mainWords.length ? mainWords[mainWords.length - 1].endS : baseEndS;
+    const lastBgEnd = bgWords.length ? bgWords[bgWords.length - 1].endS : baseEndS;
+    const endS = Math.max(baseEndS, lastMainEnd, lastBgEnd);
+    sungUntil = Math.max(sungUntil, endS);
+    cues.push({ startS, endS, isCountdown: false, text: line.text, words: mainWords, bgWords });
   }
 
   return cues;
@@ -455,14 +610,22 @@ export function LyricsStudio({
     const basePx = Math.max(23 * scaleFactor, Math.min(44 * scaleFactor, previewW * 0.028));
     const pxSize = Math.max(12, basePx * (config.textScale / 100));
     const fontStr = `800 ${pxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
-    ctx.font = fontStr;
 
-    const cues = buildLyricCues(source.lines, config.offsetMs / 1000);
+    const bgPxSize = Math.max(9, pxSize * 0.68);
+    const bgFontStr = `800 ${bgPxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
+
+    const cues = buildLyricCues(source.lines, config.offsetMs / 1000, config.splitBgVocals);
     const padV = 13 * scaleFactor;
     const topPad = 64 * scaleFactor;
     const lineHeight = pxSize * 1.4;
     const letterSpacing = -0.9 * (pxSize / 42);
+    ctx.font = fontStr;
     const spaceAdv = ctx.measureText(' ').width;
+
+    const bgLineHeight = bgPxSize * 1.32;
+    const bgLetterSpacing = -0.6 * (bgPxSize / 42);
+    ctx.font = bgFontStr;
+    const bgSpaceAdv = ctx.measureText(' ').width;
 
     const rows: LayoutRow[] = [];
     let cursorY = topPad;
@@ -482,42 +645,87 @@ export function LyricsStudio({
         continue;
       }
 
-      const wrapped: LayoutLetter[][] = [];
-      let curLine: LayoutLetter[] = [];
-      let curX = 0;
-
-      for (const w of cue.words) {
-        const chars = [...w.text];
-        const wCount = Math.max(1, chars.length);
-        let wordW = 0;
-        for (const ch of chars) wordW += Math.max(1, ctx.measureText(ch).width + letterSpacing);
-        const needed = curLine.length === 0 ? wordW : spaceAdv + wordW;
-        if (curLine.length > 0 && curX + needed > lyricsW) {
-          wrapped.push(curLine);
-          curLine = [];
-          curX = 0;
+      // 1. Wrap main vocal words
+      ctx.font = fontStr;
+      const wrappedMain: LayoutLetter[][] = [];
+      if (cue.words.length > 0) {
+        let curLine: LayoutLetter[] = [];
+        let curX = 0;
+        for (const w of cue.words) {
+          const chars = [...w.text];
+          const wCount = Math.max(1, chars.length);
+          let wordW = 0;
+          for (const ch of chars) wordW += Math.max(1, ctx.measureText(ch).width + letterSpacing);
+          const needed = curLine.length === 0 ? wordW : spaceAdv + wordW;
+          if (curLine.length > 0 && curX + needed > lyricsW) {
+            wrappedMain.push(curLine);
+            curLine = [];
+            curX = 0;
+          }
+          if (curLine.length > 0) curX += spaceAdv;
+          for (let li = 0; li < chars.length; li++) {
+            const ch = chars[li];
+            const adv = Math.max(1, ctx.measureText(ch).width + letterSpacing);
+            curLine.push({
+              ch,
+              x: curX,
+              y: 0,
+              letterIdx: li,
+              wordLetterCount: wCount,
+              wordStartS: w.startS,
+              wordEndS: w.endS,
+              isBg: false,
+            });
+            curX += adv;
+          }
         }
-        if (curLine.length > 0) curX += spaceAdv;
-        for (let li = 0; li < chars.length; li++) {
-          const ch = chars[li];
-          const adv = Math.max(1, ctx.measureText(ch).width + letterSpacing);
-          curLine.push({
-            ch,
-            x: curX,
-            y: 0,
-            letterIdx: li,
-            wordLetterCount: wCount,
-            wordStartS: w.startS,
-            wordEndS: w.endS,
-          });
-          curX += adv;
-        }
+        if (curLine.length > 0) wrappedMain.push(curLine);
       }
-      if (curLine.length > 0) wrapped.push(curLine);
 
+      // 2. Wrap parallel backing vocal sub-line words (smaller font, tight vertical gap!)
+      ctx.font = bgFontStr;
+      const wrappedBg: LayoutLetter[][] = [];
+      if (cue.bgWords.length > 0) {
+        let curLine: LayoutLetter[] = [];
+        let curX = 0;
+        for (const w of cue.bgWords) {
+          const chars = [...w.text];
+          const wCount = Math.max(1, chars.length);
+          let wordW = 0;
+          for (const ch of chars) wordW += Math.max(1, ctx.measureText(ch).width + bgLetterSpacing);
+          const needed = curLine.length === 0 ? wordW : bgSpaceAdv + wordW;
+          if (curLine.length > 0 && curX + needed > lyricsW) {
+            wrappedBg.push(curLine);
+            curLine = [];
+            curX = 0;
+          }
+          if (curLine.length > 0) curX += bgSpaceAdv;
+          for (let li = 0; li < chars.length; li++) {
+            const ch = chars[li];
+            const adv = Math.max(1, ctx.measureText(ch).width + bgLetterSpacing);
+            curLine.push({
+              ch,
+              x: curX,
+              y: 0,
+              letterIdx: li,
+              wordLetterCount: wCount,
+              wordStartS: w.startS,
+              wordEndS: w.endS,
+              isBg: true,
+            });
+            curX += adv;
+          }
+        }
+        if (curLine.length > 0) wrappedBg.push(curLine);
+      }
+
+      const mainLines = wrappedMain.length;
+      const bgLines = wrappedBg.length;
       const flat: LayoutLetter[] = [];
-      for (let ri = 0; ri < wrapped.length; ri++) {
-        const rline = wrapped[ri];
+
+      ctx.font = fontStr;
+      for (let ri = 0; ri < mainLines; ri++) {
+        const rline = wrappedMain[ri];
         const last = rline[rline.length - 1];
         const rw = last ? last.x + ctx.measureText(last.ch).width : 0;
         const xOff =
@@ -530,7 +738,31 @@ export function LyricsStudio({
         for (const lt of rline) flat.push({ ...lt, x: lt.x + xOff, y });
       }
 
-      const rh = Math.max(1, wrapped.length) * lineHeight + padV * 2;
+      const effPadV = mainLines === 0 && bgLines > 0 ? Math.max(4 * scaleFactor, padV * 0.65) : padV;
+      const bgTopY = mainLines > 0 ? padV + mainLines * lineHeight - 2 * scaleFactor : effPadV;
+
+      ctx.font = bgFontStr;
+      for (let ri = 0; ri < bgLines; ri++) {
+        const rline = wrappedBg[ri];
+        const last = rline[rline.length - 1];
+        const rw = last ? last.x + ctx.measureText(last.ch).width : 0;
+        const xOff =
+          resolvedAlign === 'center'
+            ? (lyricsW - rw) * 0.5
+            : resolvedAlign === 'right'
+              ? Math.max(0, lyricsW - rw)
+              : 0;
+        const y = bgTopY + ri * bgLineHeight;
+        for (const lt of rline) flat.push({ ...lt, x: lt.x + xOff, y });
+      }
+
+      const rh =
+        mainLines > 0 && bgLines > 0
+          ? bgTopY + bgLines * bgLineHeight + padV
+          : mainLines === 0 && bgLines > 0
+            ? bgLines * bgLineHeight + effPadV * 2
+            : Math.max(1, mainLines) * lineHeight + padV * 2;
+
       rows.push({
         offsetTop: cursorY,
         height: rh,
@@ -548,6 +780,8 @@ export function LyricsStudio({
       scaleFactor,
       pxSize,
       fontStr,
+      bgPxSize,
+      bgFontStr,
       leftColX,
       leftColW,
       lyricsX,
@@ -564,6 +798,7 @@ export function LyricsStudio({
     config.textScale,
     config.textAlign,
     config.showCover,
+    config.splitBgVocals,
     config.offsetMs,
   ]);
 
@@ -606,6 +841,8 @@ export function LyricsStudio({
             scaleFactor,
             pxSize,
             fontStr,
+            bgPxSize,
+            bgFontStr,
             leftColX,
             leftColW,
             lyricsX,
@@ -779,6 +1016,14 @@ export function LyricsStudio({
             const fAsc = metrics.fontBoundingBoxAscent || pxSize * 1.066;
             const fDesc = metrics.fontBoundingBoxDescent || pxSize * 0.3;
             const ascent = (lineHeight - (fAsc + fDesc)) * 0.5 + fAsc;
+
+            const bgLineHeight = bgPxSize * 1.32;
+            ctx.font = bgFontStr;
+            const bgMetrics = ctx.measureText('Нg');
+            const bgFAsc = bgMetrics.fontBoundingBoxAscent || bgPxSize * 1.066;
+            const bgFDesc = bgMetrics.fontBoundingBoxDescent || bgPxSize * 0.3;
+            const bgAscent = (bgLineHeight - (bgFAsc + bgFDesc)) * 0.5 + bgFAsc;
+            ctx.font = fontStr;
             const baseOffset = -(rows[0].offsetTop - anchorY);
 
             const startI = Math.max(0, active - 6);
@@ -847,30 +1092,42 @@ export function LyricsStudio({
                 const inactiveEff0 = prevActive < 0 || i > prevActive ? op0 * 0.55 : op0;
                 const inactiveEff1 = isPast ? op1 : op1 * 0.55;
                 const inactiveEffOpacity = inactiveEff0 + (inactiveEff1 - inactiveEff0) * pOp;
+                let curFontIsBg = false;
+                ctx.font = fontStr;
 
                 for (const lt of row.letters) {
+                  if (lt.isBg !== curFontIsBg) {
+                    ctx.font = lt.isBg ? bgFontStr : fontStr;
+                    curFontIsBg = lt.isBg;
+                  }
+                  const curAscent = lt.isBg ? bgAscent : ascent;
+                  const bgWeight = lt.isBg ? 0.85 : 1;
+                  const baseUnsung = unsungBase * bgWeight;
+                  const litTarget = lt.isBg ? 0.88 : 1;
+                  const liftMult = lt.isBg ? 0.72 : 1;
+
                   const wordSpan = Math.max(0.001, lt.wordEndS - lt.wordStartS);
                   const wProg = Math.max(0, Math.min(1, (timeS - lt.wordStartS) / wordSpan));
                   const isWordSinging = isActive && timeS >= lt.wordStartS && timeS < lt.wordEndS;
 
-                  let finalAlpha = rowOpacity;
+                  let finalAlpha = rowOpacity * bgWeight;
                   let liftY = 0;
                   let addGlow = false;
 
                   if (mode === 'line') {
-                    finalAlpha = rowOpacity;
+                    finalAlpha = rowOpacity * bgWeight;
                   } else if (!isActive) {
-                    finalAlpha = inactiveEffOpacity;
+                    finalAlpha = inactiveEffOpacity * bgWeight;
                   } else if (mode === 'word') {
                     if (timeS >= lt.wordStartS) {
                       const wp = EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.14));
-                      finalAlpha = unsungBase + (1 - unsungBase) * wp;
+                      finalAlpha = baseUnsung + (litTarget - baseUnsung) * wp;
                     } else {
-                      finalAlpha = unsungBase;
+                      finalAlpha = baseUnsung;
                     }
                     if (isWordSinging) {
-                      liftY = -2.0 * scaleFactor * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3));
-                      addGlow = finalAlpha > 0.45;
+                      liftY = -2.0 * scaleFactor * liftMult * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3));
+                      addGlow = finalAlpha > 0.42;
                     }
                   } else {
                     // "letter": illuminate & smoothly lift ONLY the individual letter being sung!
@@ -878,7 +1135,7 @@ export function LyricsStudio({
                     const litPos = timeS < lt.wordStartS ? 0 : wProg * count + 0.35;
                     const tLit = Math.max(0, Math.min(1, litPos - lt.letterIdx));
                     const smooth = tLit * tLit * (3 - 2 * tLit);
-                    finalAlpha = unsungBase + (1 - unsungBase) * smooth;
+                    finalAlpha = baseUnsung + (litTarget - baseUnsung) * smooth;
 
                     const slot = wordSpan / count;
                     const lStart = lt.wordStartS + lt.letterIdx * slot;
@@ -886,8 +1143,8 @@ export function LyricsStudio({
                     const u = (timeS - lStart) / waveDur;
                     if (u > 0 && u < 1) {
                       const arch = Math.max(0, Math.sin(Math.PI * Math.pow(u, 0.72)));
-                      liftY = -3.2 * scaleFactor * arch;
-                      addGlow = finalAlpha > 0.45;
+                      liftY = -3.2 * scaleFactor * liftMult * arch;
+                      addGlow = finalAlpha > 0.42;
                     }
                   }
 
@@ -901,8 +1158,9 @@ export function LyricsStudio({
 
                   ctx.globalAlpha = Math.max(0, Math.min(1, finalAlpha));
                   ctx.fillStyle = '#ffffff';
-                  ctx.fillText(lt.ch, lyricsX + lt.x, screenY + lt.y + ascent + liftY);
+                  ctx.fillText(lt.ch, lyricsX + lt.x, screenY + lt.y + curAscent + liftY);
                 }
+                if (curFontIsBg) ctx.font = fontStr;
               }
 
               ctx.restore();
@@ -1316,6 +1574,15 @@ export function LyricsStudio({
                     type="checkbox"
                     checked={config.animatedBackground}
                     onChange={(e) => update('animatedBackground', e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Бэк-вокал в скобках подстрочкой</span>
+                  <input
+                    type="checkbox"
+                    checked={config.splitBgVocals}
+                    onChange={(e) => update('splitBgVocals', e.target.checked)}
                   />
                 </label>
 

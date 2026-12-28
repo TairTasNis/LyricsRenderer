@@ -53,6 +53,8 @@ pub struct AnimationConfig {
     pub show_cover: bool,
     #[serde(default = "default_true")]
     pub animated_background: bool,
+    #[serde(default = "default_true")]
+    pub split_bg_vocals: bool,
     #[serde(default = "default_640")]
     pub row_transition_ms: f32,
     #[serde(default = "default_45")]
@@ -208,7 +210,10 @@ struct CueWord {
 
 #[derive(Debug, Clone)]
 enum CueKind {
-    Lyrics { words: Vec<CueWord> },
+    Lyrics {
+        words: Vec<CueWord>,
+        bg_words: Vec<CueWord>,
+    },
     Countdown,
 }
 
@@ -219,35 +224,17 @@ struct Cue {
     kind: CueKind,
 }
 
-fn build_lyric_cues(lines: &[LyricLine], offset_s: f64) -> Vec<Cue> {
-    let mut cues = Vec::new();
-    let mut sung_until = -offset_s;
-
-    for (idx, line) in lines.iter().enumerate() {
-        let start_s = line.time_ms as f64 / 1000.0;
-        if start_s - sung_until > 5.0 {
-            cues.push(Cue {
-                start_s: sung_until,
-                end_s: start_s,
-                kind: CueKind::Countdown,
-            });
-        }
-
-        let next_start_s = lines
-            .get(idx + 1)
-            .map(|l| l.time_ms as f64 / 1000.0)
-            .unwrap_or(start_s + 4.0);
-        let explicit_end_s = line.end_ms.map(|e| e as f64 / 1000.0).filter(|&e| e > start_s);
-        let end_s = explicit_end_s.unwrap_or_else(|| next_start_s.min(start_s + 4.0));
-
-        let mut words: Vec<CueWord> = Vec::new();
-        if !line.words.is_empty() {
-            for (wi, w) in line.words.iter().enumerate() {
-                let ws = w.start_ms as f64 / 1000.0;
-                let w_explicit_end = w.end_ms as f64 / 1000.0;
-                let next_ws = line.words.get(wi + 1).map(|nw| nw.start_ms as f64 / 1000.0);
-                let we = if let Some(nws) = next_ws {
-                    let delta = (nws - ws).max(0.05);
+fn build_line_words(line: &LyricLine, next_start_s: f64) -> Vec<CueWord> {
+    let start_s = line.time_ms as f64 / 1000.0;
+    let mut words: Vec<CueWord> = Vec::new();
+    if !line.words.is_empty() {
+        for (wi, w) in line.words.iter().enumerate() {
+            let ws = w.start_ms as f64 / 1000.0;
+            let w_explicit_end = w.end_ms as f64 / 1000.0;
+            let next_ws = line.words.get(wi + 1).map(|nw| nw.start_ms as f64 / 1000.0);
+            let we = if let Some(nws) = next_ws {
+                if nws > ws + 0.04 && (w_explicit_end <= ws + 0.06 || nws >= w_explicit_end - 0.02) {
+                    let delta = nws - ws;
                     if delta <= 3.2 {
                         ws + delta
                     } else if w_explicit_end > ws + 0.05 {
@@ -258,39 +245,279 @@ fn build_lyric_cues(lines: &[LyricLine], offset_s: f64) -> Vec<Cue> {
                 } else if w_explicit_end > ws + 0.06 {
                     w_explicit_end
                 } else {
-                    (next_start_s - ws).clamp(0.18, 2.6) + ws
-                };
-                words.push(CueWord {
-                    text: w.text.clone(),
-                    start_s: ws,
-                    end_s: we.max(ws + 0.04),
-                });
+                    ws + 0.5
+                }
+            } else if w_explicit_end > ws + 0.06 {
+                w_explicit_end
+            } else {
+                (next_start_s - ws).clamp(0.18, 2.6) + ws
+            };
+            words.push(CueWord {
+                text: w.text.clone(),
+                start_s: ws,
+                end_s: we.max(ws + 0.04),
+            });
+        }
+    } else {
+        let explicit_end_s = line.end_ms.map(|e| e as f64 / 1000.0).filter(|&e| e > start_s);
+        let span_end = explicit_end_s.unwrap_or(next_start_s);
+        let span = (span_end - start_s).max(0.3) * 0.92;
+        let raw_words: Vec<&str> = line.text.split_whitespace().collect();
+        let total_chars: usize = raw_words.iter().map(|w| w.chars().count()).sum::<usize>().max(1);
+        let mut cursor = 0usize;
+        for rw in raw_words {
+            let len = rw.chars().count().max(1);
+            let ws = start_s + span * (cursor as f64 / total_chars as f64);
+            let we = start_s + span * ((cursor + len) as f64 / total_chars as f64);
+            words.push(CueWord {
+                text: rw.to_string(),
+                start_s: ws,
+                end_s: we.max(ws + 0.04),
+            });
+            cursor += len;
+        }
+    }
+    words
+}
+
+fn is_open_paren(c: char) -> bool {
+    c == '(' || c == '（'
+}
+
+fn is_close_paren(c: char) -> bool {
+    c == ')' || c == '）'
+}
+
+fn is_orphan_punct(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '-' | '—' | '–'))
+}
+
+fn strip_outer_parens_from_bg(bg_words: &mut Vec<CueWord>) {
+    if bg_words.is_empty() {
+        return;
+    }
+    let starts_open = bg_words
+        .first()
+        .and_then(|w| w.text.chars().next())
+        .map(is_open_paren)
+        .unwrap_or(false);
+    let ends_close = bg_words
+        .last()
+        .and_then(|w| w.text.chars().last())
+        .map(is_close_paren)
+        .unwrap_or(false);
+    if starts_open && ends_close {
+        if let Some(first) = bg_words.first_mut() {
+            let mut chars = first.text.chars();
+            chars.next();
+            first.text = chars.as_str().trim_start().to_string();
+        }
+        if let Some(last) = bg_words.last_mut() {
+            let mut chars = last.text.chars();
+            chars.next_back();
+            last.text = chars.as_str().trim_end().to_string();
+        }
+        bg_words.retain(|w| !w.text.trim().is_empty());
+    }
+}
+
+/// Extract balanced `(...)` / `（...）` spans into parallel backing vocal words,
+/// preserving exact per-word timing (or proportional timing inside mixed tokens).
+fn split_parenthesized_words(words: Vec<CueWord>) -> (Vec<CueWord>, Vec<CueWord>) {
+    if words.is_empty() {
+        return (words, Vec::new());
+    }
+
+    let word_chars: Vec<Vec<char>> = words.iter().map(|w| w.text.chars().collect()).collect();
+    let total_chars: usize = word_chars.iter().map(|v| v.len()).sum();
+    let mut in_bg = vec![false; total_chars];
+    let mut outer_paren = vec![false; total_chars];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut flat_idx = 0usize;
+    let mut any_bg = false;
+
+    for chars in &word_chars {
+        for &ch in chars {
+            if is_open_paren(ch) {
+                stack.push(flat_idx);
+            } else if is_close_paren(ch) {
+                if let Some(open_idx) = stack.pop() {
+                    if stack.is_empty() && flat_idx > open_idx + 1 {
+                        outer_paren[open_idx] = true;
+                        outer_paren[flat_idx] = true;
+                        for flag in &mut in_bg[(open_idx + 1)..flat_idx] {
+                            *flag = true;
+                        }
+                        any_bg = true;
+                    }
+                }
+            }
+            flat_idx += 1;
+        }
+    }
+
+    if !any_bg {
+        return (words, Vec::new());
+    }
+
+    let mut main_out: Vec<CueWord> = Vec::new();
+    let mut bg_out: Vec<CueWord> = Vec::new();
+    let mut cursor = 0usize;
+
+    for (wi, w) in words.iter().enumerate() {
+        let chars = &word_chars[wi];
+        let mut runs: Vec<(bool, String)> = Vec::new();
+
+        for (ci, &ch) in chars.iter().enumerate() {
+            let gidx = cursor + ci;
+            if outer_paren[gidx] {
+                continue;
+            }
+            let bg = in_bg[gidx];
+            if let Some((last_bg, last_str)) = runs.last_mut() {
+                if *last_bg == bg {
+                    last_str.push(ch);
+                    continue;
+                }
+            }
+            runs.push((bg, ch.to_string()));
+        }
+        cursor += chars.len();
+
+        // Attach trailing punctuation directly after `)` to the bg run so no orphan `,` sits on main
+        if runs.len() == 2 && runs[0].0 && !runs[1].0 && is_orphan_punct(runs[1].1.trim()) {
+            let punct = runs.pop().unwrap().1;
+            runs[0].1.push_str(&punct);
+        }
+
+        let cleaned: Vec<(bool, String)> = runs
+            .into_iter()
+            .filter_map(|(bg, s)| {
+                let t = s.trim().to_string();
+                (!t.is_empty()).then_some((bg, t))
+            })
+            .collect();
+
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.len() == 1 {
+            let (bg, text) = cleaned.into_iter().next().unwrap();
+            let cw = CueWord {
+                text,
+                start_s: w.start_s,
+                end_s: w.end_s,
+            };
+            if bg {
+                bg_out.push(cw);
+            } else {
+                main_out.push(cw);
             }
         } else {
-            let span = (next_start_s - start_s).max(0.3) * 0.92;
-            let raw_words: Vec<&str> = line.text.split_whitespace().collect();
-            let total_chars: usize = raw_words.iter().map(|w| w.chars().count()).sum::<usize>().max(1);
-            let mut cursor = 0usize;
-            for rw in raw_words {
-                let len = rw.chars().count().max(1);
-                let ws = start_s + span * (cursor as f64 / total_chars as f64);
-                let we = start_s + span * ((cursor + len) as f64 / total_chars as f64);
-                words.push(CueWord {
-                    text: rw.to_string(),
-                    start_s: ws,
-                    end_s: we.max(ws + 0.04),
-                });
-                cursor += len;
+            let span = (w.end_s - w.start_s).max(0.04);
+            let sum_len: usize = cleaned.iter().map(|(_, s)| s.chars().count()).sum::<usize>().max(1);
+            let mut acc = 0usize;
+            for (bg, text) in cleaned {
+                let len = text.chars().count().max(1);
+                let rs = w.start_s + span * (acc as f64 / sum_len as f64);
+                let re = w.start_s + span * ((acc + len) as f64 / sum_len as f64);
+                let cw = CueWord {
+                    text,
+                    start_s: rs,
+                    end_s: re.max(rs + 0.04),
+                };
+                if bg {
+                    bg_out.push(cw);
+                } else {
+                    main_out.push(cw);
+                }
+                acc += len;
+            }
+        }
+    }
+
+    if bg_out.is_empty() {
+        return (words, Vec::new());
+    }
+    (main_out, bg_out)
+}
+
+fn build_lyric_cues(lines: &[LyricLine], offset_s: f64, split_bg_vocals: bool) -> Vec<Cue> {
+    let mut cues: Vec<Cue> = Vec::new();
+    let mut sung_until = -offset_s;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let start_s = line.time_ms as f64 / 1000.0;
+        let next_start_s = lines
+            .get(idx + 1)
+            .map(|l| l.time_ms as f64 / 1000.0)
+            .unwrap_or(start_s + 4.0);
+        let explicit_end_s = line.end_ms.map(|e| e as f64 / 1000.0).filter(|&e| e > start_s);
+        let base_end_s = explicit_end_s.unwrap_or_else(|| next_start_s.min(start_s + 4.0));
+
+        let raw_words = build_line_words(line, next_start_s);
+        let (main_words, mut bg_words) = if split_bg_vocals {
+            let (m, mut inline_bg) = split_parenthesized_words(raw_words);
+            if let Some(bg_line) = line.background.as_deref() {
+                let mut struct_bg = build_line_words(bg_line, next_start_s);
+                strip_outer_parens_from_bg(&mut struct_bg);
+                inline_bg.extend(struct_bg);
+            }
+            inline_bg.sort_by(|a, b| a.start_s.partial_cmp(&b.start_s).unwrap_or(std::cmp::Ordering::Equal));
+            (m, inline_bg)
+        } else {
+            (raw_words, Vec::new())
+        };
+
+        // If the entire line was in parentheses (or bg-only) and overlaps the previous main line,
+        // attach it directly as the previous line's parallel backing sub-line!
+        if split_bg_vocals && main_words.is_empty() && !bg_words.is_empty() {
+            if let Some(prev) = cues.last_mut() {
+                let prev_start = prev.start_s;
+                let prev_end = prev.end_s;
+                if let CueKind::Lyrics {
+                    words: prev_main,
+                    bg_words: prev_bg,
+                } = &mut prev.kind
+                {
+                    if !prev_main.is_empty() && start_s >= prev_start - 0.15 && start_s < prev_end - 0.05 {
+                        let bg_end = bg_words.last().map(|w| w.end_s).unwrap_or(base_end_s);
+                        prev_bg.append(&mut bg_words);
+                        prev_bg.sort_by(|a, b| {
+                            a.start_s.partial_cmp(&b.start_s).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        prev.end_s = prev.end_s.max(base_end_s).max(bg_end);
+                        sung_until = sung_until.max(prev.end_s);
+                        continue;
+                    }
+                }
             }
         }
 
-        let last_word_end = words.last().map(|w| w.end_s).unwrap_or(end_s);
-        sung_until = sung_until.max(last_word_end);
+        if main_words.is_empty() && bg_words.is_empty() {
+            continue;
+        }
+
+        if start_s - sung_until > 5.0 {
+            cues.push(Cue {
+                start_s: sung_until,
+                end_s: start_s,
+                kind: CueKind::Countdown,
+            });
+        }
+
+        let last_main_end = main_words.last().map(|w| w.end_s).unwrap_or(base_end_s);
+        let last_bg_end = bg_words.last().map(|w| w.end_s).unwrap_or(base_end_s);
+        let end_s = base_end_s.max(last_main_end).max(last_bg_end);
+        sung_until = sung_until.max(end_s);
 
         cues.push(Cue {
             start_s,
             end_s,
-            kind: CueKind::Lyrics { words },
+            kind: CueKind::Lyrics {
+                words: main_words,
+                bg_words,
+            },
         });
     }
 
@@ -326,6 +553,7 @@ struct LayoutLetter {
     word_letter_count: usize,
     word_start_s: f64,
     word_end_s: f64,
+    is_bg: bool,
 }
 
 struct CachedGlyph {
@@ -453,14 +681,24 @@ fn layout_and_bake_rows(
     top_pad: f32,
     max_blur_px: f32,
     scale_factor: f32,
-) -> (Vec<LayoutRow>, HashMap<char, CachedGlyph>) {
+) -> (Vec<LayoutRow>, HashMap<char, CachedGlyph>, HashMap<char, CachedGlyph>, f32) {
     let scale = css_px_scale(font, px_size);
     let scaled = font.as_scaled(scale);
     let line_height = px_size * 1.4;
     let letter_spacing = -0.9 * (px_size / 42.0);
     let space_adv = scaled.h_advance(font.glyph_id(' '));
 
+    let bg_px_size = (px_size * 0.68).max(11.0);
+    let bg_scale = css_px_scale(font, bg_px_size);
+    let bg_scaled = font.as_scaled(bg_scale);
+    let bg_line_height = bg_px_size * 1.32;
+    let bg_font_h = bg_scaled.ascent() - bg_scaled.descent();
+    let bg_ascent = (bg_line_height - bg_font_h) * 0.5 + bg_scaled.ascent();
+    let bg_letter_spacing = -0.6 * (bg_px_size / 42.0);
+    let bg_space_adv = bg_scaled.h_advance(font.glyph_id(' '));
+
     let mut glyphs: HashMap<char, CachedGlyph> = HashMap::new();
+    let mut bg_glyphs: HashMap<char, CachedGlyph> = HashMap::new();
     for ch in "0123456789:".chars() {
         if let Some(g) = cache_glyph_for(font, px_size, ch) {
             glyphs.insert(ch, g);
@@ -492,55 +730,104 @@ fn layout_and_bake_rows(
                 });
                 cursor_y += h;
             }
-            CueKind::Lyrics { words } => {
-                let mut wrapped: Vec<Vec<LayoutLetter>> = Vec::new();
-                let mut cur_line: Vec<LayoutLetter> = Vec::new();
-                let mut cur_x = 0.0f32;
-
-                for w in words {
-                    let chars: Vec<char> = w.text.chars().collect();
-                    let w_count = chars.len().max(1);
-                    let mut word_w = 0.0f32;
-                    for &ch in &chars {
-                        if ch != ' ' && !glyphs.contains_key(&ch) {
-                            if let Some(g) = cache_glyph_for(font, px_size, ch) {
-                                glyphs.insert(ch, g);
+            CueKind::Lyrics { words, bg_words } => {
+                // 1. Wrap main vocal words
+                let mut wrapped_main: Vec<Vec<LayoutLetter>> = Vec::new();
+                if !words.is_empty() {
+                    let mut cur_line: Vec<LayoutLetter> = Vec::new();
+                    let mut cur_x = 0.0f32;
+                    for w in words {
+                        let chars: Vec<char> = w.text.chars().collect();
+                        let w_count = chars.len().max(1);
+                        let mut word_w = 0.0f32;
+                        for &ch in &chars {
+                            if ch != ' ' && !glyphs.contains_key(&ch) {
+                                if let Some(g) = cache_glyph_for(font, px_size, ch) {
+                                    glyphs.insert(ch, g);
+                                }
                             }
+                            word_w += (scaled.h_advance(font.glyph_id(ch)) + letter_spacing).max(1.0);
                         }
-                        word_w += (scaled.h_advance(font.glyph_id(ch)) + letter_spacing).max(1.0);
-                    }
-                    let needed = if cur_line.is_empty() { word_w } else { space_adv + word_w };
-                    if !cur_line.is_empty() && cur_x + needed > max_width {
-                        wrapped.push(std::mem::take(&mut cur_line));
-                        cur_x = 0.0;
+                        let needed = if cur_line.is_empty() { word_w } else { space_adv + word_w };
+                        if !cur_line.is_empty() && cur_x + needed > max_width {
+                            wrapped_main.push(std::mem::take(&mut cur_line));
+                            cur_x = 0.0;
+                        }
+                        if !cur_line.is_empty() {
+                            cur_x += space_adv;
+                        }
+                        for (li, ch) in chars.into_iter().enumerate() {
+                            let adv = (scaled.h_advance(font.glyph_id(ch)) + letter_spacing).max(1.0);
+                            cur_line.push(LayoutLetter {
+                                ch,
+                                x: cur_x,
+                                y: 0.0,
+                                letter_idx: li,
+                                word_letter_count: w_count,
+                                word_start_s: w.start_s,
+                                word_end_s: w.end_s,
+                                is_bg: false,
+                            });
+                            cur_x += adv;
+                        }
                     }
                     if !cur_line.is_empty() {
-                        cur_x += space_adv;
+                        wrapped_main.push(cur_line);
                     }
-                    for (li, ch) in chars.into_iter().enumerate() {
-                        let adv = (scaled.h_advance(font.glyph_id(ch)) + letter_spacing).max(1.0);
-                        cur_line.push(LayoutLetter {
-                            ch,
-                            x: cur_x,
-                            y: 0.0,
-                            letter_idx: li,
-                            word_letter_count: w_count,
-                            word_start_s: w.start_s,
-                            word_end_s: w.end_s,
-                        });
-                        cur_x += adv;
-                    }
-                }
-                if !cur_line.is_empty() {
-                    wrapped.push(cur_line);
                 }
 
-                let line_count = wrapped.len().max(1);
+                // 2. Wrap parallel backing vocal sub-line words (smaller font, tight vertical gap!)
+                let mut wrapped_bg: Vec<Vec<LayoutLetter>> = Vec::new();
+                if !bg_words.is_empty() {
+                    let mut cur_line: Vec<LayoutLetter> = Vec::new();
+                    let mut cur_x = 0.0f32;
+                    for w in bg_words {
+                        let chars: Vec<char> = w.text.chars().collect();
+                        let w_count = chars.len().max(1);
+                        let mut word_w = 0.0f32;
+                        for &ch in &chars {
+                            if ch != ' ' && !bg_glyphs.contains_key(&ch) {
+                                if let Some(g) = cache_glyph_for(font, bg_px_size, ch) {
+                                    bg_glyphs.insert(ch, g);
+                                }
+                            }
+                            word_w += (bg_scaled.h_advance(font.glyph_id(ch)) + bg_letter_spacing).max(1.0);
+                        }
+                        let needed = if cur_line.is_empty() { word_w } else { bg_space_adv + word_w };
+                        if !cur_line.is_empty() && cur_x + needed > max_width {
+                            wrapped_bg.push(std::mem::take(&mut cur_line));
+                            cur_x = 0.0;
+                        }
+                        if !cur_line.is_empty() {
+                            cur_x += bg_space_adv;
+                        }
+                        for (li, ch) in chars.into_iter().enumerate() {
+                            let adv = (bg_scaled.h_advance(font.glyph_id(ch)) + bg_letter_spacing).max(1.0);
+                            cur_line.push(LayoutLetter {
+                                ch,
+                                x: cur_x,
+                                y: 0.0,
+                                letter_idx: li,
+                                word_letter_count: w_count,
+                                word_start_s: w.start_s,
+                                word_end_s: w.end_s,
+                                is_bg: true,
+                            });
+                            cur_x += adv;
+                        }
+                    }
+                    if !cur_line.is_empty() {
+                        wrapped_bg.push(cur_line);
+                    }
+                }
+
+                let main_lines = wrapped_main.len();
+                let bg_lines = wrapped_bg.len();
                 let mut flat = Vec::new();
                 let mut min_lx = i32::MAX;
                 let mut max_lx = i32::MIN;
 
-                for (ri, rline) in wrapped.into_iter().enumerate() {
+                for (ri, rline) in wrapped_main.into_iter().enumerate() {
                     let rw = rline
                         .last()
                         .map(|l| l.x + scaled.h_advance(font.glyph_id(l.ch)))
@@ -564,7 +851,50 @@ fn layout_and_bake_rows(
                     }
                 }
 
-                let h = line_count as f32 * line_height + pad_v * 2.0;
+                let eff_pad_v = if main_lines == 0 && bg_lines > 0 {
+                    (pad_v * 0.65).max(4.0 * scale_factor)
+                } else {
+                    pad_v
+                };
+                // Tight spacing right under the main vocal line!
+                let bg_top_y = if main_lines > 0 {
+                    pad_v + main_lines as f32 * line_height - 2.0 * scale_factor
+                } else {
+                    eff_pad_v
+                };
+
+                for (ri, rline) in wrapped_bg.into_iter().enumerate() {
+                    let rw = rline
+                        .last()
+                        .map(|l| l.x + bg_scaled.h_advance(font.glyph_id(l.ch)))
+                        .unwrap_or(0.0);
+                    let x_off = match align {
+                        "center" => (max_width - rw) * 0.5,
+                        "right" => (max_width - rw).max(0.0),
+                        _ => 0.0,
+                    };
+                    let y = bg_top_y + ri as f32 * bg_line_height;
+                    for mut lt in rline {
+                        lt.x += x_off;
+                        lt.y = y;
+                        if let Some(g) = bg_glyphs.get(&lt.ch) {
+                            let gx0 = lt.x.round() as i32 + g.min_x;
+                            let gx1 = gx0 + g.width as i32;
+                            min_lx = min_lx.min(gx0);
+                            max_lx = max_lx.max(gx1);
+                        }
+                        flat.push(lt);
+                    }
+                }
+
+                let h = if main_lines > 0 && bg_lines > 0 {
+                    bg_top_y + bg_lines as f32 * bg_line_height + pad_v
+                } else if main_lines == 0 && bg_lines > 0 {
+                    bg_lines as f32 * bg_line_height + eff_pad_v * 2.0
+                } else {
+                    main_lines.max(1) as f32 * line_height + pad_v * 2.0
+                };
+
                 if min_lx > max_lx {
                     min_lx = 0;
                     max_lx = 4;
@@ -576,22 +906,27 @@ fn layout_and_bake_rows(
                 // Pre-bake base (r=0) crisp 1-channel alpha mask!
                 let mut base_mask = vec![0u8; mask_w * mask_h];
                 for lt in &flat {
-                    let Some(g) = glyphs.get(&lt.ch) else { continue };
+                    let (g_opt, cur_ascent, weight256) = if lt.is_bg {
+                        (bg_glyphs.get(&lt.ch), bg_ascent, 218u32) // 0.85x weight for subtle sub-line hierarchy
+                    } else {
+                        (glyphs.get(&lt.ch), ascent, 256u32)
+                    };
+                    let Some(g) = g_opt else { continue };
                     let gx0 = row_pad + (lt.x.round() as i32 - bbox_x) + g.min_x;
-                    let gy0 = row_pad + (lt.y + ascent).round() as i32 + g.min_y;
+                    let gy0 = row_pad + (lt.y + cur_ascent).round() as i32 + g.min_y;
                     for gy in 0..g.height {
                         let ly = gy0 + gy as i32;
                         if ly < 0 || ly >= mask_h as i32 { continue; }
                         let row_off = ly as usize * mask_w;
                         let g_off = gy * g.width;
                         for gx in 0..g.width {
-                            let ga = g.alpha[g_off + gx];
+                            let ga = g.alpha[g_off + gx] as u32;
                             if ga == 0 { continue; }
                             let lx = gx0 + gx as i32;
                             if lx < 0 || lx >= mask_w as i32 { continue; }
+                            let s = (ga * weight256) >> 8;
                             let dst = &mut base_mask[row_off + lx as usize];
                             let d = *dst as u32;
-                            let s = ga as u32;
                             *dst = (s + ((d * (255 - s) + 128) >> 8)).min(255) as u8;
                         }
                     }
@@ -622,7 +957,7 @@ fn layout_and_bake_rows(
         }
     }
 
-    (rows_out, glyphs)
+    (rows_out, glyphs, bg_glyphs, bg_ascent)
 }
 
 // ============================================================================
@@ -1425,6 +1760,7 @@ fn render_frame_rgb(
     cues: &[Cue],
     rows: &[LayoutRow],
     glyphs: &HashMap<char, CachedGlyph>,
+    bg_glyphs: &HashMap<char, CachedGlyph>,
     bold_font: &FontArc,
     bg_w: usize,
     bg_h: usize,
@@ -1435,6 +1771,7 @@ fn render_frame_rgb(
     scale_factor: f32,
     px_size: f32,
     ascent: f32,
+    bg_ascent: f32,
     lyrics_x: f32,
     lyrics_w: f32,
     resolved_align: &str,
@@ -1620,7 +1957,12 @@ fn render_frame_rgb(
         let mut has_singing = false;
 
         for lt in &row.letters {
-            let Some(g) = glyphs.get(&lt.ch) else { continue };
+            let (g_opt, cur_ascent, base_unsung, lit_target, lift_mult) = if lt.is_bg {
+                (bg_glyphs.get(&lt.ch), bg_ascent, unsung_base * 0.85, 0.88f32, 0.72f32)
+            } else {
+                (glyphs.get(&lt.ch), ascent, unsung_base, 1.0f32, 1.0f32)
+            };
+            let Some(g) = g_opt else { continue };
             let word_span = (lt.word_end_s - lt.word_start_s).max(0.001);
             let w_prog = ((time_s - lt.word_start_s) / word_span).clamp(0.0, 1.0);
             let is_word_singing = time_s >= lt.word_start_s && time_s < lt.word_end_s;
@@ -1630,19 +1972,19 @@ fn render_frame_rgb(
                     let wp = CubicBezier::EASE_OUT
                         .eval(((time_s - lt.word_start_s) / 0.14).clamp(0.0, 1.0))
                         as f32;
-                    unsung_base + (1.0 - unsung_base) * wp
+                    base_unsung + (lit_target - base_unsung) * wp
                 } else {
-                    unsung_base
+                    base_unsung
                 };
                 let lift = if is_word_singing {
                     let lp = CubicBezier::EASE_OUT
                         .eval(((time_s - lt.word_start_s) / 0.30).clamp(0.0, 1.0))
                         as f32;
-                    -2.0 * scale_factor * lp
+                    -2.0 * scale_factor * lift_mult * lp
                 } else {
                     0.0
                 };
-                (alpha, lift, is_word_singing && alpha > 0.45)
+                (alpha, lift, is_word_singing && alpha > 0.42)
             } else {
                 // "letter": illuminate & smoothly lift ONLY the individual letter being sung!
                 let count = lt.word_letter_count as f64;
@@ -1653,7 +1995,7 @@ fn render_frame_rgb(
                 };
                 let t_lit = (lit_pos - lt.letter_idx as f64).clamp(0.0, 1.0) as f32;
                 let smooth = t_lit * t_lit * (3.0 - 2.0 * t_lit);
-                let alpha = unsung_base + (1.0 - unsung_base) * smooth;
+                let alpha = base_unsung + (lit_target - base_unsung) * smooth;
 
                 let slot = word_span / count;
                 let l_start = lt.word_start_s + (lt.letter_idx as f64) * slot;
@@ -1662,16 +2004,16 @@ fn render_frame_rgb(
                 let (lift, letter_singing) = if u > 0.0 && u < 1.0 {
                     // Fast rise, smooth settle per letter (creates a fluid per-letter wave!)
                     let arch = (std::f64::consts::PI * u.powf(0.72)).sin().max(0.0) as f32;
-                    (-3.2 * scale_factor * arch, true)
+                    (-3.2 * scale_factor * lift_mult * arch, true)
                 } else {
                     (0.0, false)
                 };
-                (alpha, lift, letter_singing && alpha > 0.45)
+                (alpha, lift, letter_singing && alpha > 0.42)
             };
 
             let la256 = (letter_alpha * 256.0).round() as u32;
             let gx0 = row.pad + (lt.x.round() as i32 - row.bbox_x) + g.min_x;
-            let gy0 = row.pad + (lt.y + ascent + lift_y).round() as i32 + g.min_y;
+            let gy0 = row.pad + (lt.y + cur_ascent + lift_y).round() as i32 + g.min_y;
             if add_glow {
                 has_singing = true;
             }
@@ -1775,10 +2117,10 @@ where
     let ascent = (line_height - font_h) * 0.5 + scaled_font.ascent();
 
     let offset_s = config.offset_ms as f64 / 1000.0;
-    let cues = build_lyric_cues(lines, offset_s);
+    let cues = build_lyric_cues(lines, offset_s, config.split_bg_vocals);
     let pad_v = 13.0 * scale_factor;
     let top_pad = 64.0 * scale_factor;
-    let (rows, glyphs) = layout_and_bake_rows(
+    let (rows, glyphs, bg_glyphs, bg_ascent) = layout_and_bake_rows(
         &cues,
         &bold_font,
         px_size,
@@ -1977,6 +2319,7 @@ where
                     &cues,
                     &rows,
                     &glyphs,
+                    &bg_glyphs,
                     &bold_font,
                     bg_w,
                     bg_h,
@@ -1987,6 +2330,7 @@ where
                     scale_factor,
                     px_size,
                     ascent,
+                    bg_ascent,
                     lyrics_x,
                     lyrics_w,
                     resolved_align,
@@ -2054,4 +2398,72 @@ where
     });
 
     Ok(output_path.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lyrics::types::LyricWord;
+
+    #[test]
+    fn test_split_parenthesized_inline_and_overlapping() {
+        let lines = vec![
+            LyricLine {
+                time_ms: 1000,
+                end_ms: Some(4000),
+                text: "Я иду домой (иду домой)".to_string(),
+                words: vec![
+                    LyricWord { start_ms: 1000, end_ms: 1400, text: "Я".into(), syllables: None },
+                    LyricWord { start_ms: 1400, end_ms: 2000, text: "иду".into(), syllables: None },
+                    LyricWord { start_ms: 2000, end_ms: 2700, text: "домой".into(), syllables: None },
+                    LyricWord { start_ms: 2200, end_ms: 2900, text: "(иду".into(), syllables: None },
+                    LyricWord { start_ms: 2900, end_ms: 3800, text: "домой)".into(), syllables: None },
+                ],
+                background: None,
+                alignment: None,
+            },
+            LyricLine {
+                time_ms: 5000,
+                end_ms: Some(8000),
+                text: "Свет погас".to_string(),
+                words: vec![],
+                background: None,
+                alignment: None,
+            },
+            // Separate all-parenthesized line overlapping line 2 (5000..8000)
+            LyricLine {
+                time_ms: 6200,
+                end_ms: Some(8500),
+                text: "(оу, да)".to_string(),
+                words: vec![],
+                background: None,
+                alignment: None,
+            },
+        ];
+
+        let cues = build_lyric_cues(&lines, 0.0, true);
+        assert_eq!(cues.len(), 2, "Overlapping parenthesized line should merge into previous cue");
+
+        match &cues[0].kind {
+            CueKind::Lyrics { words, bg_words } => {
+                let m: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+                let b: Vec<&str> = bg_words.iter().map(|w| w.text.as_str()).collect();
+                assert_eq!(m, vec!["Я", "иду", "домой"]);
+                assert_eq!(b, vec!["иду", "домой"]);
+                assert!((bg_words[0].start_s - 2.2).abs() < 1e-6);
+            }
+            _ => panic!("expected lyrics cue"),
+        }
+
+        match &cues[1].kind {
+            CueKind::Lyrics { words, bg_words } => {
+                let m: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+                let b: Vec<&str> = bg_words.iter().map(|w| w.text.as_str()).collect();
+                assert_eq!(m, vec!["Свет", "погас"]);
+                assert_eq!(b, vec!["оу,", "да"]);
+                assert!((cues[1].end_s - 8.5).abs() < 1e-6);
+            }
+            _ => panic!("expected lyrics cue"),
+        }
+    }
 }
