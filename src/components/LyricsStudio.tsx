@@ -25,6 +25,7 @@ import {
   type ProviderResult,
   type RenderProgressEvent,
 } from '../types';
+import { buildTranscription } from '../utils/translit';
 
 interface LyricsStudioProps {
   source: ProviderResult;
@@ -87,6 +88,8 @@ interface CueWord {
   endS: number;
 }
 
+type LetterKind = 'main' | 'bg' | 'roman';
+
 interface Cue {
   startS: number;
   endS: number;
@@ -94,6 +97,8 @@ interface Cue {
   text: string;
   words: CueWord[];
   bgWords: CueWord[];
+  romanization: string | null;
+  isDuetRight: boolean;
 }
 
 interface LayoutLetter {
@@ -104,13 +109,15 @@ interface LayoutLetter {
   wordLetterCount: number;
   wordStartS: number;
   wordEndS: number;
-  isBg: boolean;
+  kind: LetterKind;
 }
 
 interface LayoutRow {
   offsetTop: number;
   height: number;
   isCountdown: boolean;
+  isDuetRight: boolean;
+  originRatioX: number;
   startS: number;
   endS: number;
   letters: LayoutLetter[];
@@ -119,11 +126,14 @@ interface LayoutRow {
 interface LayoutCache {
   previewW: number;
   previewH: number;
+  isPortrait: boolean;
   scaleFactor: number;
   pxSize: number;
   fontStr: string;
   bgPxSize: number;
   bgFontStr: string;
+  romanPxSize: number;
+  romanFontStr: string;
   leftColX: number;
   leftColW: number;
   lyricsX: number;
@@ -286,7 +296,13 @@ function splitParenthesizedWords(words: CueWord[]): { main: CueWord[]; bg: CueWo
   return { main: mainOut, bg: bgOut };
 }
 
-function buildLyricCues(lines: LyricLine[], offsetS: number, splitBgVocals: boolean): Cue[] {
+function buildLyricCues(
+  lines: LyricLine[],
+  offsetS: number,
+  splitBgVocals: boolean,
+  duetAlignment: boolean,
+  showRomanization: boolean,
+): Cue[] {
   const cues: Cue[] = [];
   let sungUntil = -offsetS;
 
@@ -327,14 +343,40 @@ function buildLyricCues(lines: LyricLine[], offsetS: number, splitBgVocals: bool
     if (mainWords.length === 0 && bgWords.length === 0) continue;
 
     if (startS - sungUntil > 5) {
-      cues.push({ startS: sungUntil, endS: startS, isCountdown: true, text: '', words: [], bgWords: [] });
+      cues.push({
+        startS: sungUntil,
+        endS: startS,
+        isCountdown: true,
+        text: '',
+        words: [],
+        bgWords: [],
+        romanization: null,
+        isDuetRight: false,
+      });
     }
 
     const lastMainEnd = mainWords.length ? mainWords[mainWords.length - 1].endS : baseEndS;
     const lastBgEnd = bgWords.length ? bgWords[bgWords.length - 1].endS : baseEndS;
     const endS = Math.max(baseEndS, lastMainEnd, lastBgEnd);
     sungUntil = Math.max(sungUntil, endS);
-    cues.push({ startS, endS, isCountdown: false, text: line.text, words: mainWords, bgWords });
+
+    const isDuetRight = duetAlignment && line.alignment === 'end';
+    let romanization: string | null = null;
+    if (showRomanization) {
+      const plain = (mainWords.length > 0 ? mainWords : bgWords).map((w) => w.text).join(' ');
+      romanization = buildTranscription(plain, line.romanization);
+    }
+
+    cues.push({
+      startS,
+      endS,
+      isCountdown: false,
+      text: line.text,
+      words: mainWords,
+      bgWords,
+      romanization,
+      isDuetRight,
+    });
   }
 
   return cues;
@@ -419,11 +461,14 @@ function drawWrappedStaticText(
   return cy;
 }
 
-const RESOLUTIONS = [
-  { label: '1080p 16:9', w: 1920, h: 1080 },
-  { label: '1080p 9:16', w: 1080, h: 1920 },
-  { label: '720p 16:9', w: 1280, h: 720 },
-];
+const QUALITY_TIERS = [
+  { id: '720p', label: '720p', shortSide: 720, longSide: 1280 },
+  { id: '1080p', label: '1080p', shortSide: 1080, longSide: 1920 },
+  { id: '2k', label: '2K', shortSide: 1440, longSide: 2560 },
+  { id: '4k', label: '4K', shortSide: 2160, longSide: 3840 },
+] as const;
+
+const FPS_OPTIONS = [30, 60, 120] as const;
 
 type SettingsTab = 'motion' | 'style' | 'export';
 
@@ -584,21 +629,27 @@ export function LyricsStudio({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const previewW = config.width >= config.height ? 960 : 540;
+    const isPortrait = config.height > config.width;
+    const previewW = isPortrait ? 540 : 960;
     const previewH = Math.round((previewW * config.height) / config.width);
     if (canvas.width !== previewW || canvas.height !== previewH) {
       canvas.width = previewW;
       canvas.height = previewH;
     }
 
-    const scaleFactor = previewH / 1080;
+    const scaleFactor = Math.min(previewW, previewH) / 1080;
     let leftColX = 0;
     let leftColW = 0;
     let lyricsX = 0;
     let lyricsW = previewW * 0.84;
     let resolvedAlign: 'left' | 'center' | 'right' = 'center';
 
-    if (config.showCover && previewW >= previewH) {
+    if (isPortrait) {
+      const padX = 68 * scaleFactor;
+      lyricsX = padX;
+      lyricsW = previewW - padX * 2;
+      resolvedAlign = config.textAlign === 'auto' ? 'left' : config.textAlign;
+    } else if (config.showCover) {
       const padX = Math.max(30 * scaleFactor, Math.min(88 * scaleFactor, previewW * 0.05));
       const gap = Math.max(30 * scaleFactor, Math.min(100 * scaleFactor, previewW * 0.06));
       const inner = previewW - padX * 2 - gap;
@@ -613,14 +664,26 @@ export function LyricsStudio({
       resolvedAlign = config.textAlign === 'auto' ? 'center' : config.textAlign;
     }
 
-    const basePx = Math.max(23 * scaleFactor, Math.min(44 * scaleFactor, previewW * 0.028));
+    const basePx = isPortrait
+      ? 46 * scaleFactor
+      : Math.max(23 * scaleFactor, Math.min(44 * scaleFactor, previewW * 0.028));
     const pxSize = Math.max(12, basePx * (config.textScale / 100));
     const fontStr = `800 ${pxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
 
     const bgPxSize = Math.max(9, pxSize * 0.68);
     const bgFontStr = `800 ${bgPxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
 
-    const cues = buildLyricCues(source.lines, config.offsetMs / 1000, config.splitBgVocals);
+    const romanPxSize = Math.max(8, pxSize * 0.48);
+    const romanFontStr = `500 ${romanPxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
+
+    const cues = buildLyricCues(
+      source.lines,
+      config.offsetMs / 1000,
+      config.splitBgVocals,
+      config.duetAlignment,
+      config.showRomanization,
+    );
+    const hasAnyDuet = cues.some((c) => !c.isCountdown && c.isDuetRight);
     const padV = 13 * scaleFactor;
     const topPad = 64 * scaleFactor;
     const lineHeight = pxSize * 1.4;
@@ -633,16 +696,24 @@ export function LyricsStudio({
     ctx.font = bgFontStr;
     const bgSpaceAdv = ctx.measureText(' ').width;
 
+    const romanLineHeight = romanPxSize * 1.35;
+    const romanLetterSpacing = -0.2 * (romanPxSize / 42);
+    ctx.font = romanFontStr;
+    const romanSpaceAdv = ctx.measureText(' ').width;
+
     const rows: LayoutRow[] = [];
     let cursorY = topPad;
 
     for (const cue of cues) {
       if (cue.isCountdown) {
         const rh = lineHeight + padV * 2;
+        const baseOrigin = resolvedAlign === 'center' ? 0.5 : resolvedAlign === 'right' ? 1 : 0;
         rows.push({
           offsetTop: cursorY,
           height: rh,
           isCountdown: true,
+          isDuetRight: false,
+          originRatioX: baseOrigin,
           startS: cue.startS,
           endS: cue.endS,
           letters: [],
@@ -650,6 +721,13 @@ export function LyricsStudio({
         cursorY += rh;
         continue;
       }
+
+      const rowAlign: 'left' | 'center' | 'right' = hasAnyDuet
+        ? cue.isDuetRight
+          ? 'right'
+          : 'left'
+        : resolvedAlign;
+      const originRatioX = rowAlign === 'center' ? 0.5 : rowAlign === 'right' ? 1 : 0;
 
       // 1. Wrap main vocal words
       ctx.font = fontStr;
@@ -680,7 +758,7 @@ export function LyricsStudio({
               wordLetterCount: wCount,
               wordStartS: w.startS,
               wordEndS: w.endS,
-              isBg: false,
+              kind: 'main',
             });
             curX += adv;
           }
@@ -717,7 +795,7 @@ export function LyricsStudio({
               wordLetterCount: wCount,
               wordStartS: w.startS,
               wordEndS: w.endS,
-              isBg: true,
+              kind: 'bg',
             });
             curX += adv;
           }
@@ -725,8 +803,44 @@ export function LyricsStudio({
         if (curLine.length > 0) wrappedBg.push(curLine);
       }
 
+      // 3. Wrap optional transcription / romanization sub-line
+      ctx.font = romanFontStr;
+      const wrappedRoman: LayoutLetter[][] = [];
+      if (cue.romanization) {
+        let curLine: LayoutLetter[] = [];
+        let curX = 0;
+        for (const word of cue.romanization.trim().split(/\s+/).filter(Boolean)) {
+          const chars = [...word];
+          let wordW = 0;
+          for (const ch of chars) wordW += Math.max(1, ctx.measureText(ch).width + romanLetterSpacing);
+          const needed = curLine.length === 0 ? wordW : romanSpaceAdv + wordW;
+          if (curLine.length > 0 && curX + needed > lyricsW) {
+            wrappedRoman.push(curLine);
+            curLine = [];
+            curX = 0;
+          }
+          if (curLine.length > 0) curX += romanSpaceAdv;
+          for (const ch of chars) {
+            const adv = Math.max(1, ctx.measureText(ch).width + romanLetterSpacing);
+            curLine.push({
+              ch,
+              x: curX,
+              y: 0,
+              letterIdx: 0,
+              wordLetterCount: 1,
+              wordStartS: cue.startS,
+              wordEndS: cue.endS,
+              kind: 'roman',
+            });
+            curX += adv;
+          }
+        }
+        if (curLine.length > 0) wrappedRoman.push(curLine);
+      }
+
       const mainLines = wrappedMain.length;
       const bgLines = wrappedBg.length;
+      const romanLines = wrappedRoman.length;
       const flat: LayoutLetter[] = [];
 
       ctx.font = fontStr;
@@ -735,9 +849,9 @@ export function LyricsStudio({
         const last = rline[rline.length - 1];
         const rw = last ? last.x + ctx.measureText(last.ch).width : 0;
         const xOff =
-          resolvedAlign === 'center'
+          rowAlign === 'center'
             ? (lyricsW - rw) * 0.5
-            : resolvedAlign === 'right'
+            : rowAlign === 'right'
               ? Math.max(0, lyricsW - rw)
               : 0;
         const y = padV + ri * lineHeight;
@@ -753,26 +867,49 @@ export function LyricsStudio({
         const last = rline[rline.length - 1];
         const rw = last ? last.x + ctx.measureText(last.ch).width : 0;
         const xOff =
-          resolvedAlign === 'center'
+          rowAlign === 'center'
             ? (lyricsW - rw) * 0.5
-            : resolvedAlign === 'right'
+            : rowAlign === 'right'
               ? Math.max(0, lyricsW - rw)
               : 0;
         const y = bgTopY + ri * bgLineHeight;
         for (const lt of rline) flat.push({ ...lt, x: lt.x + xOff, y });
       }
 
-      const rh =
+      const afterVocalsY =
         mainLines > 0 && bgLines > 0
-          ? bgTopY + bgLines * bgLineHeight + padV
+          ? bgTopY + bgLines * bgLineHeight
           : mainLines === 0 && bgLines > 0
-            ? bgLines * bgLineHeight + effPadV * 2
-            : Math.max(1, mainLines) * lineHeight + padV * 2;
+            ? effPadV + bgLines * bgLineHeight
+            : padV + Math.max(1, mainLines) * lineHeight;
+
+      const romanTopY = afterVocalsY + 1 * scaleFactor;
+      ctx.font = romanFontStr;
+      for (let ri = 0; ri < romanLines; ri++) {
+        const rline = wrappedRoman[ri];
+        const last = rline[rline.length - 1];
+        const rw = last ? last.x + ctx.measureText(last.ch).width : 0;
+        const xOff =
+          rowAlign === 'center'
+            ? (lyricsW - rw) * 0.5
+            : rowAlign === 'right'
+              ? Math.max(0, lyricsW - rw)
+              : 0;
+        const y = romanTopY + ri * romanLineHeight;
+        for (const lt of rline) flat.push({ ...lt, x: lt.x + xOff, y });
+      }
+
+      const rh =
+        romanLines > 0
+          ? romanTopY + romanLines * romanLineHeight + effPadV
+          : afterVocalsY + effPadV;
 
       rows.push({
         offsetTop: cursorY,
         height: rh,
         isCountdown: false,
+        isDuetRight: cue.isDuetRight,
+        originRatioX,
         startS: cue.startS,
         endS: cue.endS,
         letters: flat,
@@ -783,11 +920,14 @@ export function LyricsStudio({
     layoutRef.current = {
       previewW,
       previewH,
+      isPortrait,
       scaleFactor,
       pxSize,
       fontStr,
       bgPxSize,
       bgFontStr,
+      romanPxSize,
+      romanFontStr,
       leftColX,
       leftColW,
       lyricsX,
@@ -805,6 +945,8 @@ export function LyricsStudio({
     config.textAlign,
     config.showCover,
     config.splitBgVocals,
+    config.duetAlignment,
+    config.showRomanization,
     config.offsetMs,
   ]);
 
@@ -844,11 +986,14 @@ export function LyricsStudio({
           const {
             previewW: w,
             previewH: h,
+            isPortrait,
             scaleFactor,
             pxSize,
             fontStr,
             bgPxSize,
             bgFontStr,
+            romanPxSize,
+            romanFontStr,
             leftColX,
             leftColW,
             lyricsX,
@@ -860,13 +1005,24 @@ export function LyricsStudio({
 
           const tSec = timeRef.current;
 
-          // 1. Exact TesifyV2 Background + 3 Orbiting Blurred Cover Layers + Shade
+          // 1. Background (Checkerboard for Transparent Alpha OR Exact TesifyV2 3-Orbit Cover Background)
           ctx.save();
           ctx.filter = 'none';
           ctx.globalAlpha = 1;
           ctx.globalCompositeOperation = 'source-over';
 
-          if (!cfg.animatedBackground) {
+          if (cfg.transparentBackground) {
+            const tile = 16;
+            ctx.fillStyle = '#1b1d22';
+            ctx.fillRect(0, 0, w, h);
+            ctx.fillStyle = '#252830';
+            for (let ty = 0; ty < h; ty += tile) {
+              const offset = ((ty / tile) & 1) * tile;
+              for (let tx = offset; tx < w; tx += tile * 2) {
+                ctx.fillRect(tx, ty, tile, tile);
+              }
+            }
+          } else if (!cfg.animatedBackground) {
             ctx.fillStyle = '#121212';
             ctx.fillRect(0, 0, w, h);
           } else {
@@ -939,8 +1095,98 @@ export function LyricsStudio({
             ctx.fillRect(0, 0, w, h);
           }
 
-          // 2. Left Column: Cover Art + Title + Artist (exact TesifyV2!)
-          if (cfg.showCover && w >= h) {
+          // 2. Cover Art + Title + Artist (Landscape left column OR Portrait 9:16 top header + bottom bar!)
+          let portraitTopClip = 0;
+          if (cfg.showCover && isPortrait) {
+            const padX = 68 * scaleFactor;
+            const topY = 88 * scaleFactor;
+            const miniCard = Math.max(
+              56 * scaleFactor,
+              Math.min(180 * scaleFactor, 112 * (cfg.coverScale / 100) * scaleFactor),
+            );
+            const radius = Math.min(16 * scaleFactor, miniCard * 0.22);
+
+            ctx.save();
+            ctx.shadowColor = 'rgba(0,0,0,0.24)';
+            ctx.shadowBlur = 28 * scaleFactor;
+            ctx.shadowOffsetY = 10 * scaleFactor;
+            drawRoundedRectPath(ctx, padX, topY, miniCard, miniCard, radius);
+            ctx.fillStyle = 'rgba(255,255,255,0.08)';
+            ctx.fill();
+            ctx.restore();
+
+            const covImg = coverImgRef.current;
+            if (covImg) {
+              ctx.save();
+              drawRoundedRectPath(ctx, padX, topY, miniCard, miniCard, radius);
+              ctx.clip();
+              const side = Math.min(covImg.width, covImg.height);
+              const sx = (covImg.width - side) / 2;
+              const sy = (covImg.height - side) / 2;
+              ctx.drawImage(covImg, sx, sy, side, side, padX, topY, miniCard, miniCard);
+              ctx.restore();
+            }
+
+            const textX = padX + miniCard + 24 * scaleFactor;
+            const textMaxW = Math.max(100 * scaleFactor, w - padX - textX);
+            const titlePx = Math.max(10, 30 * scaleFactor);
+            const artistPx = Math.max(8, 21 * scaleFactor);
+            const blockH = titlePx * 1.25 + 6 * scaleFactor + artistPx * 1.3;
+            const titleY = topY + Math.max(0, (miniCard - blockH) * 0.5);
+
+            ctx.save();
+            ctx.textBaseline = 'top';
+            ctx.fillStyle = '#f8f9f7';
+            ctx.font = `800 ${titlePx}px "Manrope", "Segoe UI", sans-serif`;
+            const afterT = drawWrappedStaticText(
+              ctx,
+              titleRef.current || 'Track',
+              textX,
+              titleY,
+              textMaxW,
+              titlePx * 1.25,
+            );
+            ctx.fillStyle = 'rgba(255,255,255,0.68)';
+            ctx.font = `500 ${artistPx}px "Manrope", "Segoe UI", sans-serif`;
+            drawWrappedStaticText(
+              ctx,
+              artistRef.current || '',
+              textX,
+              afterT + 4 * scaleFactor,
+              textMaxW,
+              artistPx * 1.3,
+            );
+            ctx.restore();
+
+            portraitTopClip = topY + miniCard + 34 * scaleFactor;
+
+            // Portrait bottom Apple Music progress bar
+            const barW = w - padX * 2;
+            const barH = Math.max(3, 7 * scaleFactor);
+            const barY = h - 108 * scaleFactor;
+            const barR = barH * 0.5;
+            const prog = Math.max(0, Math.min(1, tSec / Math.max(1, totalDurRef.current)));
+
+            ctx.save();
+            drawRoundedRectPath(ctx, padX, barY, barW, barH, barR);
+            ctx.fillStyle = 'rgba(255,255,255,0.22)';
+            ctx.fill();
+            if (prog > 0.002) {
+              drawRoundedRectPath(ctx, padX, barY, Math.max(barH, barW * prog), barH, barR);
+              ctx.fillStyle = 'rgba(255,255,255,0.88)';
+              ctx.fill();
+            }
+            const clockPx = Math.max(9, 20 * scaleFactor);
+            ctx.font = `500 ${clockPx}px "Manrope", "Segoe UI", sans-serif`;
+            ctx.fillStyle = 'rgba(255,255,255,0.56)';
+            ctx.textBaseline = 'top';
+            const leftLbl = formatClock(tSec);
+            const rightLbl = `-${formatClock(Math.max(0, totalDurRef.current - tSec))}`;
+            ctx.fillText(leftLbl, padX, barY + barH + 12 * scaleFactor);
+            const rw = ctx.measureText(rightLbl).width;
+            ctx.fillText(rightLbl, w - padX - rw, barY + barH + 12 * scaleFactor);
+            ctx.restore();
+          } else if (cfg.showCover && !isPortrait) {
             const maxCoverH = Math.max(72 * scaleFactor, h - 285 * scaleFactor);
             const cardPx = Math.max(
               72 * scaleFactor,
@@ -1002,7 +1248,7 @@ export function LyricsStudio({
           if (rows.length > 0) {
             const timeS = tSec - cfg.offsetMs / 1000;
             const active = activeCueAt(cues, timeS);
-            const anchorY = h * 0.32;
+            const anchorY = isPortrait && cfg.showCover ? h * 0.36 : h * 0.32;
             const transS = Math.max(0.12, cfg.rowTransitionMs / 1000);
             const staggerMs = Math.max(0, cfg.rowStaggerMs);
             const mode = cfg.animationMode;
@@ -1013,8 +1259,6 @@ export function LyricsStudio({
             const pBlur = EASE(sinceActiveChange / 0.5);
             const pScale = EASE_OUT(sinceActiveChange / 0.5);
 
-            const originRatioX =
-              resolvedAlign === 'center' ? 0.5 : resolvedAlign === 'right' ? 1 : 0;
             const lineHeight = pxSize * 1.4;
             ctx.font = fontStr;
             ctx.textBaseline = 'alphabetic';
@@ -1029,8 +1273,19 @@ export function LyricsStudio({
             const bgFAsc = bgMetrics.fontBoundingBoxAscent || bgPxSize * 1.066;
             const bgFDesc = bgMetrics.fontBoundingBoxDescent || bgPxSize * 0.3;
             const bgAscent = (bgLineHeight - (bgFAsc + bgFDesc)) * 0.5 + bgFAsc;
+
+            const romanLineHeight = romanPxSize * 1.35;
+            ctx.font = romanFontStr;
+            const rMetrics = ctx.measureText('Нg');
+            const rFAsc = rMetrics.fontBoundingBoxAscent || romanPxSize * 1.066;
+            const rFDesc = rMetrics.fontBoundingBoxDescent || romanPxSize * 0.3;
+            const romanAscent = (romanLineHeight - (rFAsc + rFDesc)) * 0.5 + rFAsc;
+
             ctx.font = fontStr;
             const baseOffset = -(rows[0].offsetTop - anchorY);
+
+            const portraitBottomClip = h - 148 * scaleFactor;
+            const fadeZone = 110 * scaleFactor;
 
             const startI = Math.max(0, active - 6);
             const endI = Math.min(rows.length, Math.max(8, active + 10));
@@ -1051,6 +1306,15 @@ export function LyricsStudio({
               const screenY = row.offsetTop + rowTranslateY;
               if (screenY > h + 100 || screenY + row.height < -140) continue;
 
+              const viewportFade =
+                isPortrait && cfg.showCover
+                  ? Math.min(
+                      Math.max(0, Math.min(1, (screenY - portraitTopClip) / fadeZone)),
+                      Math.max(0, Math.min(1, (portraitBottomClip - (screenY + row.height)) / fadeZone)),
+                    )
+                  : 1;
+              if (viewportFade <= 0.005) continue;
+
               const op0 = targetOpacity(i, prevActive, row.isCountdown, cfg);
               const op1 = targetOpacity(i, active, row.isCountdown, cfg);
               const rowOpacity = op0 + (op1 - op0) * pOp;
@@ -1067,7 +1331,7 @@ export function LyricsStudio({
               const isActive = i === active;
               const isPast = i < active;
 
-              const ox = lyricsX + lyricsW * originRatioX;
+              const ox = lyricsX + lyricsW * row.originRatioX;
               const oy = screenY + row.height * 0.5;
 
               ctx.save();
@@ -1090,67 +1354,75 @@ export function LyricsStudio({
                     : resolvedAlign === 'right'
                       ? lyricsX + Math.max(0, lyricsW - rw)
                       : lyricsX;
-                ctx.globalAlpha = rowOpacity;
+                ctx.globalAlpha = rowOpacity * viewportFade;
                 ctx.fillStyle = '#ffffff';
                 ctx.fillText(label, lx, screenY + 13 * scaleFactor + ascent);
               } else {
                 const unsungBase = op0 * 0.55 + (0.29 - op0 * 0.55) * pOp;
+                const romanActiveAlpha = op0 * 0.55 * 0.62 + (0.68 - op0 * 0.55 * 0.62) * pOp;
                 const inactiveEff0 = prevActive < 0 || i > prevActive ? op0 * 0.55 : op0;
                 const inactiveEff1 = isPast ? op1 : op1 * 0.55;
                 const inactiveEffOpacity = inactiveEff0 + (inactiveEff1 - inactiveEff0) * pOp;
-                let curFontIsBg = false;
+                let curKind: LetterKind = 'main';
                 ctx.font = fontStr;
 
                 for (const lt of row.letters) {
-                  if (lt.isBg !== curFontIsBg) {
-                    ctx.font = lt.isBg ? bgFontStr : fontStr;
-                    curFontIsBg = lt.isBg;
+                  if (lt.kind !== curKind) {
+                    ctx.font = lt.kind === 'bg' ? bgFontStr : lt.kind === 'roman' ? romanFontStr : fontStr;
+                    curKind = lt.kind;
                   }
-                  const curAscent = lt.isBg ? bgAscent : ascent;
-                  const bgWeight = lt.isBg ? 0.85 : 1;
-                  const baseUnsung = unsungBase * bgWeight;
-                  const litTarget = lt.isBg ? 0.88 : 1;
-                  const liftMult = lt.isBg ? 0.72 : 1;
+                  const curAscent = lt.kind === 'bg' ? bgAscent : lt.kind === 'roman' ? romanAscent : ascent;
 
-                  const wordSpan = Math.max(0.001, lt.wordEndS - lt.wordStartS);
-                  const wProg = Math.max(0, Math.min(1, (timeS - lt.wordStartS) / wordSpan));
-                  const isWordSinging = isActive && timeS >= lt.wordStartS && timeS < lt.wordEndS;
-
-                  let finalAlpha = rowOpacity * bgWeight;
+                  let finalAlpha = 0;
                   let liftY = 0;
                   let addGlow = false;
 
-                  if (mode === 'line') {
-                    finalAlpha = rowOpacity * bgWeight;
-                  } else if (!isActive) {
-                    finalAlpha = inactiveEffOpacity * bgWeight;
-                  } else if (mode === 'word') {
-                    if (timeS >= lt.wordStartS) {
-                      const wp = EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.14));
-                      finalAlpha = baseUnsung + (litTarget - baseUnsung) * wp;
-                    } else {
-                      finalAlpha = baseUnsung;
-                    }
-                    if (isWordSinging) {
-                      liftY = -2.0 * scaleFactor * liftMult * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3));
-                      addGlow = finalAlpha > 0.42;
-                    }
+                  if (lt.kind === 'roman') {
+                    finalAlpha = isActive && mode !== 'line'
+                      ? romanActiveAlpha
+                      : (mode === 'line' ? rowOpacity : inactiveEffOpacity) * 0.62;
                   } else {
-                    // "letter": illuminate & smoothly lift ONLY the individual letter being sung!
-                    const count = lt.wordLetterCount;
-                    const litPos = timeS < lt.wordStartS ? 0 : wProg * count + 0.35;
-                    const tLit = Math.max(0, Math.min(1, litPos - lt.letterIdx));
-                    const smooth = tLit * tLit * (3 - 2 * tLit);
-                    finalAlpha = baseUnsung + (litTarget - baseUnsung) * smooth;
+                    const isBg = lt.kind === 'bg';
+                    const bgWeight = isBg ? 0.85 : 1;
+                    const baseUnsung = unsungBase * bgWeight;
+                    const litTarget = isBg ? 0.88 : 1;
+                    const liftMult = isBg ? 0.72 : 1;
 
-                    const slot = wordSpan / count;
-                    const lStart = lt.wordStartS + lt.letterIdx * slot;
-                    const waveDur = Math.max(0.22, slot * 1.45);
-                    const u = (timeS - lStart) / waveDur;
-                    if (u > 0 && u < 1) {
-                      const arch = Math.max(0, Math.sin(Math.PI * Math.pow(u, 0.72)));
-                      liftY = -3.2 * scaleFactor * liftMult * arch;
-                      addGlow = finalAlpha > 0.42;
+                    const wordSpan = Math.max(0.001, lt.wordEndS - lt.wordStartS);
+                    const wProg = Math.max(0, Math.min(1, (timeS - lt.wordStartS) / wordSpan));
+                    const isWordSinging = isActive && timeS >= lt.wordStartS && timeS < lt.wordEndS;
+
+                    if (mode === 'line') {
+                      finalAlpha = rowOpacity * bgWeight;
+                    } else if (!isActive) {
+                      finalAlpha = inactiveEffOpacity * bgWeight;
+                    } else if (mode === 'word') {
+                      if (timeS >= lt.wordStartS) {
+                        const wp = EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.14));
+                        finalAlpha = baseUnsung + (litTarget - baseUnsung) * wp;
+                      } else {
+                        finalAlpha = baseUnsung;
+                      }
+                      if (isWordSinging) {
+                        liftY = -2.0 * scaleFactor * liftMult * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3));
+                        addGlow = finalAlpha > 0.42;
+                      }
+                    } else {
+                      const count = lt.wordLetterCount;
+                      const litPos = timeS < lt.wordStartS ? 0 : wProg * count + 0.35;
+                      const tLit = Math.max(0, Math.min(1, litPos - lt.letterIdx));
+                      const smooth = tLit * tLit * (3 - 2 * tLit);
+                      finalAlpha = baseUnsung + (litTarget - baseUnsung) * smooth;
+
+                      const slot = wordSpan / count;
+                      const lStart = lt.wordStartS + lt.letterIdx * slot;
+                      const waveDur = Math.max(0.22, slot * 1.45);
+                      const u = (timeS - lStart) / waveDur;
+                      if (u > 0 && u < 1) {
+                        const arch = Math.max(0, Math.sin(Math.PI * Math.pow(u, 0.72)));
+                        liftY = -3.2 * scaleFactor * liftMult * arch;
+                        addGlow = finalAlpha > 0.42;
+                      }
                     }
                   }
 
@@ -1162,11 +1434,11 @@ export function LyricsStudio({
                     ctx.shadowBlur = 0;
                   }
 
-                  ctx.globalAlpha = Math.max(0, Math.min(1, finalAlpha));
+                  ctx.globalAlpha = Math.max(0, Math.min(1, finalAlpha * viewportFade));
                   ctx.fillStyle = '#ffffff';
                   ctx.fillText(lt.ch, lyricsX + lt.x, screenY + lt.y + curAscent + liftY);
                 }
-                if (curFontIsBg) ctx.font = fontStr;
+                if (curKind !== 'main') ctx.font = fontStr;
               }
 
               ctx.restore();
@@ -1221,10 +1493,16 @@ export function LyricsStudio({
       const defaultPath = await invoke<string>('get_default_output_path', {
         title: title || 'lyrics',
         artist: artist || '',
+        transparent: config.transparentBackground,
       });
       const chosenPath = await save({
         defaultPath,
-        filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+        filters: config.transparentBackground
+          ? [
+              { name: 'MOV ProRes 4444 (Прозрачный фон)', extensions: ['mov'] },
+              { name: 'WebM VP9 (Прозрачный фон)', extensions: ['webm'] },
+            ]
+          : [{ name: 'MP4 Video', extensions: ['mp4'] }],
       });
       if (!chosenPath) return;
 
@@ -1369,33 +1647,64 @@ export function LyricsStudio({
           <div className="render-card">
             <div className="render-row">
               <div className="render-presets">
-                {RESOLUTIONS.map((r) => (
+                <button
+                  type="button"
+                  className={`mini-pill ${config.width >= config.height ? 'active' : ''}`}
+                  onClick={() => {
+                    const shortSide = Math.min(config.width, config.height);
+                    const longSide = Math.max(config.width, config.height);
+                    setConfig((p) => ({ ...p, width: longSide, height: shortSide }));
+                  }}
+                  disabled={rendering}
+                >
+                  16:9
+                </button>
+                <button
+                  type="button"
+                  className={`mini-pill ${config.height > config.width ? 'active' : ''}`}
+                  onClick={() => {
+                    const shortSide = Math.min(config.width, config.height);
+                    const longSide = Math.max(config.width, config.height);
+                    setConfig((p) => ({ ...p, width: shortSide, height: longSide }));
+                  }}
+                  disabled={rendering}
+                >
+                  9:16
+                </button>
+                <span className="preset-sep" />
+                {QUALITY_TIERS.map((q) => {
+                  const curShort = Math.min(config.width, config.height);
+                  const portrait = config.height > config.width;
+                  return (
+                    <button
+                      key={q.id}
+                      type="button"
+                      className={`mini-pill ${curShort === q.shortSide ? 'active' : ''}`}
+                      onClick={() =>
+                        setConfig((p) => ({
+                          ...p,
+                          width: portrait ? q.shortSide : q.longSide,
+                          height: portrait ? q.longSide : q.shortSide,
+                        }))
+                      }
+                      disabled={rendering}
+                    >
+                      {q.label}
+                    </button>
+                  );
+                })}
+                <span className="preset-sep" />
+                {FPS_OPTIONS.map((f) => (
                   <button
-                    key={r.label}
+                    key={f}
                     type="button"
-                    className={`mini-pill ${config.width === r.w && config.height === r.h ? 'active' : ''}`}
-                    onClick={() => setConfig((p) => ({ ...p, width: r.w, height: r.h }))}
+                    className={`mini-pill ${config.fps === f ? 'active' : ''}`}
+                    onClick={() => update('fps', f)}
                     disabled={rendering}
                   >
-                    {r.label}
+                    {f} fps
                   </button>
                 ))}
-                <button
-                  type="button"
-                  className={`mini-pill ${config.fps === 30 ? 'active' : ''}`}
-                  onClick={() => update('fps', 30)}
-                  disabled={rendering}
-                >
-                  30 fps
-                </button>
-                <button
-                  type="button"
-                  className={`mini-pill ${config.fps === 60 ? 'active' : ''}`}
-                  onClick={() => update('fps', 60)}
-                  disabled={rendering}
-                >
-                  60 fps
-                </button>
               </div>
 
               {rendering ? (
@@ -1406,7 +1715,7 @@ export function LyricsStudio({
               ) : (
                 <button type="button" className="render-btn" onClick={handleRender}>
                   <Film size={15} />
-                  Рендерить (Rust)
+                  {config.transparentBackground ? 'Рендер Alpha' : 'Рендерить (Rust)'}
                 </button>
               )}
             </div>
@@ -1581,7 +1890,17 @@ export function LyricsStudio({
                   <input
                     type="checkbox"
                     checked={config.animatedBackground}
+                    disabled={config.transparentBackground}
                     onChange={(e) => update('animatedBackground', e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Прозрачный фон (MOV / WebM Alpha)</span>
+                  <input
+                    type="checkbox"
+                    checked={config.transparentBackground}
+                    onChange={(e) => update('transparentBackground', e.target.checked)}
                   />
                 </label>
 
@@ -1591,6 +1910,24 @@ export function LyricsStudio({
                     type="checkbox"
                     checked={config.splitBgVocals}
                     onChange={(e) => update('splitBgVocals', e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Дуэты (второй вокал справа)</span>
+                  <input
+                    type="checkbox"
+                    checked={config.duetAlignment}
+                    onChange={(e) => update('duetAlignment', e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>Транскрипция под строкой</span>
+                  <input
+                    type="checkbox"
+                    checked={config.showRomanization}
+                    onChange={(e) => update('showRomanization', e.target.checked)}
                   />
                 </label>
 

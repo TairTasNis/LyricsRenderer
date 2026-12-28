@@ -474,10 +474,18 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                 words: bg_words,
                 background: None,
                 alignment: None,
+                romanization: None,
             }))
         } else {
             None
         };
+        let romanization = item
+            .get("romanized")
+            .or_else(|| item.get("transliteration"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let is_end = item
             .get("element")
             .map(|el| {
@@ -499,6 +507,7 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                 words,
                 background,
                 alignment: Some(alignment),
+                romanization,
             });
         } else if let Some(bg_line) = background {
             lines.push(LyricLine {
@@ -508,6 +517,7 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                 words: Vec::new(),
                 background: Some(bg_line),
                 alignment: Some(alignment),
+                romanization,
             });
         } else if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
             let trimmed = txt.trim();
@@ -519,6 +529,7 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                     words: Vec::new(),
                     background: None,
                     alignment: Some(alignment),
+                    romanization,
                 });
             }
         }
@@ -754,6 +765,7 @@ pub async fn fetch_paxsenix(ctx: &FetchContext) -> Option<ProviderSuccess> {
                         words: if is_syl { words } else { Vec::new() },
                         background: None,
                         alignment: Some("start".to_string()),
+                        romanization: None,
                     });
                 }
             }

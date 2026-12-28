@@ -845,6 +845,13 @@ select {
   flex-wrap: wrap;
 }
 
+.preset-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border-strong);
+  margin: 0 2px;
+}
+
 .mini-pill {
   height: 30px;
   padding: 0 11px;

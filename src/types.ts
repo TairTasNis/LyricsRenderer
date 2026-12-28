@@ -20,6 +20,7 @@ export interface LyricLine {
   words: LyricWord[];
   background?: LyricLine;
   alignment?: 'start' | 'end';
+  romanization?: string;
 }
 
 export interface ProviderResult {
@@ -99,6 +100,9 @@ export interface AnimationConfig {
   showCover: boolean;
   animatedBackground: boolean;
   splitBgVocals: boolean;
+  duetAlignment: boolean;
+  showRomanization: boolean;
+  transparentBackground: boolean;
   rowTransitionMs: number;
   rowStaggerMs: number;
   maxLineBlurPx: number;
@@ -132,6 +136,9 @@ export const DEFAULT_ANIMATION_CONFIG: AnimationConfig = {
   showCover: true,
   animatedBackground: true,
   splitBgVocals: true,
+  duetAlignment: true,
+  showRomanization: false,
+  transparentBackground: false,
   rowTransitionMs: 640,
   rowStaggerMs: 45,
   maxLineBlurPx: 2.5,

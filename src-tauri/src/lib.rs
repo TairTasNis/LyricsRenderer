@@ -1,6 +1,7 @@
 pub mod link_resolver;
 pub mod lyrics;
 pub mod renderer;
+pub mod translit;
 pub mod ytmusic;
 
 use std::path::PathBuf;
@@ -68,7 +69,11 @@ async fn load_yt_audio(
 }
 
 #[tauri::command]
-async fn get_default_output_path(title: String, artist: String) -> Result<String, String> {
+async fn get_default_output_path(
+    title: String,
+    artist: String,
+    transparent: Option<bool>,
+) -> Result<String, String> {
     let dir = dirs::video_dir()
         .or_else(dirs::desktop_dir)
         .unwrap_or_else(std::env::temp_dir);
@@ -85,10 +90,12 @@ async fn get_default_output_path(title: String, artist: String) -> Result<String
             .trim()
             .to_string()
     };
+    let ext = if transparent.unwrap_or(false) { "mov" } else { "mp4" };
+    let suffix = if transparent.unwrap_or(false) { "(lyrics alpha)" } else { "(lyrics)" };
     let name = match (safe(&artist).is_empty(), safe(&title).is_empty()) {
-        (false, false) => format!("{} - {} (lyrics).mp4", safe(&artist), safe(&title)),
-        (true, false) => format!("{} (lyrics).mp4", safe(&title)),
-        _ => "lyrics_video.mp4".to_string(),
+        (false, false) => format!("{} - {} {suffix}.{ext}", safe(&artist), safe(&title)),
+        (true, false) => format!("{} {suffix}.{ext}", safe(&title)),
+        _ => format!("lyrics_video.{ext}"),
     };
     let full: PathBuf = dir.join(name);
     Ok(full.to_string_lossy().into_owned())

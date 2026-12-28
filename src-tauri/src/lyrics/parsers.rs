@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use once_cell::sync::Lazy;
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -447,15 +449,74 @@ fn merge_ttml_pieces(pieces: &[Piece]) -> Vec<LyricWord> {
     words
 }
 
+fn collect_ttml_transliterations(nodes: &[XmlNode], out: &mut HashMap<String, String>) {
+    for node in nodes {
+        if let XmlNode::Element(el) = node {
+            if el.local_name().eq_ignore_ascii_case("transliteration") {
+                for child in &el.children {
+                    if let XmlNode::Element(t_el) = child {
+                        if t_el.local_name().eq_ignore_ascii_case("text") {
+                            if let Some(key) = t_el.attr("for") {
+                                let mut buf = String::new();
+                                extract_plain_xml(&t_el.children, &mut buf);
+                                let cleaned = decode_entities(&buf)
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                if !cleaned.is_empty() && !out.contains_key(key) {
+                                    out.insert(key.to_string(), cleaned);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                collect_ttml_transliterations(&el.children, out);
+            }
+        }
+    }
+}
+
+fn extract_inline_roman(nodes: &[XmlNode], out: &mut String) {
+    for node in nodes {
+        if let XmlNode::Element(el) = node {
+            if el.attr("ttm:role") == Some("x-roman") {
+                let mut buf = String::new();
+                extract_plain_xml(&el.children, &mut buf);
+                if !buf.trim().is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(buf.trim());
+                }
+            } else {
+                extract_inline_roman(&el.children, out);
+            }
+        }
+    }
+}
+
 pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
     let tree = parse_xml_tree(ttml);
     let mut paragraphs = Vec::new();
     find_paragraphs(&tree, &mut paragraphs);
+    let mut translit_map = HashMap::new();
+    collect_ttml_transliterations(&tree, &mut translit_map);
 
     let mut lines = Vec::new();
     for p in paragraphs {
         let agent = p.attr("ttm:agent").unwrap_or("");
         let alignment = if agent == "v2" { "end" } else { "start" }.to_string();
+
+        let romanization = p
+            .attr("itunes:key")
+            .and_then(|k| translit_map.get(k).cloned())
+            .or_else(|| {
+                let mut r = String::new();
+                extract_inline_roman(&p.children, &mut r);
+                let cleaned = decode_entities(&r).split_whitespace().collect::<Vec<_>>().join(" ");
+                (!cleaned.is_empty()).then_some(cleaned)
+            });
 
         let mut pieces = Vec::new();
         let mut bg_pieces = Vec::new();
@@ -471,6 +532,7 @@ pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
                 words: bg_words,
                 background: None,
                 alignment: None,
+                romanization: None,
             }))
         } else {
             None
@@ -492,6 +554,7 @@ pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
                         words: Vec::new(),
                         background: None,
                         alignment: Some(alignment),
+                        romanization,
                     });
                 }
             }
@@ -507,6 +570,7 @@ pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
                 words,
                 background,
                 alignment: Some(alignment),
+                romanization,
             });
         }
     }
@@ -592,6 +656,7 @@ pub fn parse_karaoke_lrc(raw: &str) -> Vec<LyricLine> {
             words,
             background: None,
             alignment: Some("start".to_string()),
+            romanization: None,
         });
     }
     lines.sort_by_key(|l| l.time_ms);
@@ -642,6 +707,7 @@ pub fn parse_enhanced_lrc(lrc: &str) -> Vec<LyricLine> {
                     words: Vec::new(),
                     background: None,
                     alignment: Some("start".to_string()),
+                    romanization: None,
                 });
             }
             continue;
@@ -677,6 +743,7 @@ pub fn parse_enhanced_lrc(lrc: &str) -> Vec<LyricLine> {
             words,
             background: None,
             alignment: Some("start".to_string()),
+            romanization: None,
         });
     }
     lines
@@ -719,6 +786,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                 words: Vec::new(),
                 background: None,
                 alignment: Some("start".to_string()),
+                romanization: None,
             });
         }
     }
@@ -741,6 +809,7 @@ pub fn parse_plain_lyrics(content: &str) -> Vec<LyricLine> {
             words: Vec::new(),
             background: None,
             alignment: Some("start".to_string()),
+            romanization: None,
         })
         .collect()
 }
