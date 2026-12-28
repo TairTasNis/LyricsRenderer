@@ -475,18 +475,33 @@ fn cache_dir() -> PathBuf {
     base.join("LyricsViewer").join("audio_cache")
 }
 
-async fn download_cover_if_needed(dir: &Path, video_id: &str, url: Option<&str>) -> Option<PathBuf> {
-    let target = dir.join(format!("{video_id}_cover.jpg"));
+async fn download_cover_if_needed(
+    dir: &Path,
+    video_id: &str,
+    preferred_cover_url: Option<&str>,
+    fallback_thumb_url: Option<&str>,
+) -> Option<PathBuf> {
+    let target = if preferred_cover_url.is_some() {
+        dir.join(format!("{video_id}_pref_cover.jpg"))
+    } else {
+        dir.join(format!("{video_id}_cover.jpg"))
+    };
     if target.exists() {
         return Some(target);
     }
-    let urls: Vec<String> = match url {
-        Some(u) => vec![
-            u.to_string(),
-            format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
-        ],
-        None => vec![format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")],
-    };
+    let mut urls: Vec<String> = Vec::new();
+    if let Some(pu) = preferred_cover_url {
+        if !pu.trim().is_empty() {
+            urls.push(pu.to_string());
+        }
+    }
+    if let Some(u) = fallback_thumb_url {
+        if !u.trim().is_empty() {
+            urls.push(u.to_string());
+        }
+    }
+    urls.push(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+
     for u in urls {
         if let Ok(resp) = YTM_CLIENT.get(&u).send().await {
             if resp.status().is_success() {
@@ -507,21 +522,43 @@ pub async fn load_youtube_music_audio(
     artist: &str,
     target_duration_sec: Option<i64>,
 ) -> Result<AudioTrackInfo, String> {
-    let query = format!("{} {}", artist, title).trim().to_string();
-    if query.is_empty() {
-        return Err("Не указано название трека для загрузки аудио".to_string());
-    }
+    load_youtube_music_audio_with_hints(media_server, title, artist, target_duration_sec, None, None).await
+}
 
-    let mut candidates = search_ytm_innertube(&query).await;
-    if candidates.is_empty() {
-        candidates = search_ytdlp_fallback(&format!("{} audio", query)).await;
-    }
-    if candidates.is_empty() {
-        return Err("Не удалось найти трек в YouTube Music".to_string());
-    }
+pub async fn load_youtube_music_audio_with_hints(
+    media_server: &LocalMediaServer,
+    title: &str,
+    artist: &str,
+    target_duration_sec: Option<i64>,
+    preferred_video_id: Option<&str>,
+    preferred_cover_url: Option<&str>,
+) -> Result<AudioTrackInfo, String> {
+    let picked = if let Some(vid) = preferred_video_id.map(str::trim).filter(|s| s.len() == 11) {
+        Candidate {
+            video_id: vid.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            duration_sec: target_duration_sec.map(|d| d as f64),
+            thumbnail_url: preferred_cover_url.map(str::to_string),
+            source_kind: "youtube_direct".to_string(),
+        }
+    } else {
+        let query = format!("{} {}", artist, title).trim().to_string();
+        if query.is_empty() {
+            return Err("Не указано название трека для загрузки аудио".to_string());
+        }
 
-    let picked = pick_best_candidate(&candidates, target_duration_sec)
-        .ok_or_else(|| "Подходящий трек не найден".to_string())?;
+        let mut candidates = search_ytm_innertube(&query).await;
+        if candidates.is_empty() {
+            candidates = search_ytdlp_fallback(&format!("{} audio", query)).await;
+        }
+        if candidates.is_empty() {
+            return Err("Не удалось найти трек в YouTube Music".to_string());
+        }
+
+        pick_best_candidate(&candidates, target_duration_sec)
+            .ok_or_else(|| "Подходящий трек не найден".to_string())?
+    };
 
     let dir = cache_dir();
     tokio::fs::create_dir_all(&dir)
@@ -529,7 +566,12 @@ pub async fn load_youtube_music_audio(
         .map_err(|e| format!("Не удалось создать папку кэша: {e}"))?;
 
     // Download cover art in parallel with audio!
-    let cover_fut = download_cover_if_needed(&dir, &picked.video_id, picked.thumbnail_url.as_deref());
+    let cover_fut = download_cover_if_needed(
+        &dir,
+        &picked.video_id,
+        preferred_cover_url,
+        picked.thumbnail_url.as_deref(),
+    );
 
     let target_m4a = dir.join(format!("{}.m4a", picked.video_id));
 
@@ -612,7 +654,12 @@ pub async fn load_youtube_music_audio(
         .await;
 
     let (cover_path, cover_url) = if let Some(cp) = cover_opt {
-        let cu = media_server.register_cover(&picked.video_id, cp.clone()).await;
+        let cover_key = if preferred_cover_url.is_some() {
+            format!("{}_pref", picked.video_id)
+        } else {
+            picked.video_id.clone()
+        };
+        let cu = media_server.register_cover(&cover_key, cp.clone()).await;
         (Some(cp.to_string_lossy().into_owned()), Some(cu))
     } else {
         (None, None)

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { SearchBar } from './components/SearchBar';
+import { SearchBar, type SearchParams } from './components/SearchBar';
 import { SourcesAccordion } from './components/SourcesAccordion';
 import { LyricsViewerCard } from './components/LyricsViewerCard';
 import { LyricsStudio } from './components/LyricsStudio';
@@ -13,14 +13,22 @@ export default function App() {
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [studioOpen, setStudioOpen] = useState(false);
+  const [trackHints, setTrackHints] = useState<{
+    videoId: string | null;
+    coverUrl: string | null;
+  }>({ videoId: null, coverUrl: null });
 
   const hasState = Boolean(loading || error || data);
 
-  const handleSearch = async (params: { q: string; artist: string; duration: string }) => {
+  const handleSearch = async (params: SearchParams) => {
     setLoading(true);
     setError(null);
     setSourcesOpen(false);
     setStudioOpen(false);
+    setTrackHints({
+      videoId: params.preferredVideoId ?? null,
+      coverUrl: params.preferredCoverUrl ?? null,
+    });
 
     try {
       const payload = await invoke<SearchLyricsResponse>('search_lyrics', {
@@ -52,6 +60,8 @@ export default function App() {
         title={activeSource.matchedTitle || data.resolved.title}
         artist={activeSource.matchedArtist || data.resolved.artist}
         durationSec={activeSource.matchedDurationSec ?? data.resolved.durationSec}
+        preferredVideoId={trackHints.videoId}
+        preferredCoverUrl={trackHints.coverUrl}
         onBack={() => setStudioOpen(false)}
       />
     );

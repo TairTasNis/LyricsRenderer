@@ -31,6 +31,8 @@ interface LyricsStudioProps {
   title: string;
   artist: string;
   durationSec: number | null;
+  preferredVideoId?: string | null;
+  preferredCoverUrl?: string | null;
   onBack: () => void;
 }
 
@@ -430,6 +432,8 @@ export function LyricsStudio({
   title,
   artist,
   durationSec,
+  preferredVideoId,
+  preferredCoverUrl,
   onBack,
 }: LyricsStudioProps) {
   const [config, setConfig] = useState<AnimationConfig>(DEFAULT_ANIMATION_CONFIG);
@@ -491,6 +495,8 @@ export function LyricsStudio({
         title,
         artist,
         durationSec: durationSec ?? null,
+        preferredVideoId: preferredVideoId ?? null,
+        preferredCoverUrl: preferredCoverUrl ?? null,
       });
       setAudioInfo(info);
       return info;
@@ -505,7 +511,7 @@ export function LyricsStudio({
   useEffect(() => {
     loadAudio();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [title, artist, durationSec]);
+  }, [title, artist, durationSec, preferredVideoId, preferredCoverUrl]);
 
   // Load cover image + build padded feathered-blur orbit texture (exact TesifyV2 blur(60px) saturate(1.65)!)
   // Drawing inner 160x160 centered inside a 256x256 transparent canvas eliminates ALL sharp diagonal edges!
@@ -1240,6 +1246,8 @@ export function LyricsStudio({
         title: title || null,
         artist: artist || null,
         durationSec: durationSec ?? null,
+        preferredVideoId: preferredVideoId ?? null,
+        preferredCoverUrl: preferredCoverUrl ?? null,
         outputPath: chosenPath,
       });
     } catch (err) {

@@ -74,6 +74,16 @@ export interface AudioTrackInfo {
   sourceKind: string;
 }
 
+export interface ResolvedTrackLink {
+  provider: 'spotify' | 'youtube_music' | 'youtube' | string;
+  title: string;
+  artist: string;
+  durationSec?: number | null;
+  coverUrl?: string | null;
+  youtubeVideoId?: string | null;
+  sourceUrl: string;
+}
+
 export type LyricsAnimationMode = 'letter' | 'word' | 'line';
 export type LyricsAlign = 'auto' | 'left' | 'center' | 'right';
 

@@ -205,6 +205,66 @@ select {
   transform: scale(0.98);
 }
 
+/* Recognized Spotify / YouTube link status pill */
+.link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  max-width: 100%;
+  margin: 0 6px;
+  padding: 5px 12px 5px 8px;
+  border-radius: 9999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  box-shadow: var(--shadow-bar);
+  animation: fadeSlide 0.18s ease-out;
+}
+
+.link-pill.error {
+  color: #b91c1c;
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.2);
+  padding-left: 12px;
+}
+
+.link-pill-thumb {
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.link-pill-provider {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.link-pill-provider.spotify {
+  background: rgba(29, 185, 84, 0.12);
+  color: #15803d;
+}
+
+.link-pill-provider.youtube_music,
+.link-pill-provider.youtube {
+  background: rgba(239, 68, 68, 0.11);
+  color: #b91c1c;
+}
+
+.link-pill-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  font-weight: 500;
+}
+
 /* Optional inline extra fields */
 .extra-fields {
   display: grid;

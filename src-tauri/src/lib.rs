@@ -1,3 +1,4 @@
+pub mod link_resolver;
 pub mod lyrics;
 pub mod renderer;
 pub mod ytmusic;
@@ -8,10 +9,11 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use link_resolver::{resolve_track_link as resolve_track_link_impl, ResolvedTrackLink};
 use lyrics::repository::search_all_lyrics;
 use lyrics::types::{LyricLine, SearchLyricsResponse};
 use renderer::{render_video_blocking, AnimationConfig};
-use ytmusic::{load_youtube_music_audio, AudioTrackInfo, LocalMediaServer};
+use ytmusic::{load_youtube_music_audio_with_hints, AudioTrackInfo, LocalMediaServer};
 
 pub struct AppState {
     pub media_server: LocalMediaServer,
@@ -41,13 +43,28 @@ async fn search_lyrics(
 }
 
 #[tauri::command]
+async fn resolve_track_link(url: String) -> Result<ResolvedTrackLink, String> {
+    resolve_track_link_impl(&url).await
+}
+
+#[tauri::command]
 async fn load_yt_audio(
     state: State<'_, AppState>,
     title: String,
     artist: String,
     duration_sec: Option<i64>,
+    preferred_video_id: Option<String>,
+    preferred_cover_url: Option<String>,
 ) -> Result<AudioTrackInfo, String> {
-    load_youtube_music_audio(&state.media_server, &title, &artist, duration_sec).await
+    load_youtube_music_audio_with_hints(
+        &state.media_server,
+        &title,
+        &artist,
+        duration_sec,
+        preferred_video_id.as_deref(),
+        preferred_cover_url.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -89,6 +106,8 @@ async fn render_lyrics_video(
     title: Option<String>,
     artist: Option<String>,
     duration_sec: Option<i64>,
+    preferred_video_id: Option<String>,
+    preferred_cover_url: Option<String>,
     output_path: String,
 ) -> Result<String, String> {
     state.cancel_render.store(false, Ordering::Relaxed);
@@ -104,7 +123,10 @@ async fn render_lyrics_video(
     if (config.include_audio && final_audio_path.is_none())
         || (config.show_cover && final_cover_path.is_none())
     {
-        if !t_str.trim().is_empty() || !a_str.trim().is_empty() {
+        if !t_str.trim().is_empty()
+            || !a_str.trim().is_empty()
+            || preferred_video_id.as_deref().is_some_and(|v| !v.trim().is_empty())
+        {
             let _ = app.emit(
                 "render-progress",
                 renderer::RenderProgressEvent {
@@ -117,8 +139,15 @@ async fn render_lyrics_video(
                     message: Some("Загрузка аудио и обложки из YouTube Music...".to_string()),
                 },
             );
-            let track =
-                load_youtube_music_audio(&state.media_server, &t_str, &a_str, duration_sec).await?;
+            let track = load_youtube_music_audio_with_hints(
+                &state.media_server,
+                &t_str,
+                &a_str,
+                duration_sec,
+                preferred_video_id.as_deref(),
+                preferred_cover_url.as_deref(),
+            )
+            .await?;
             if final_audio_path.is_none() {
                 final_audio_path = Some(track.file_path);
             }
@@ -169,6 +198,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             search_lyrics,
+            resolve_track_link,
             load_yt_audio,
             get_default_output_path,
             render_lyrics_video,
