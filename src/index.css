@@ -1612,6 +1612,17 @@ select {
   animation: spin 0.9s linear infinite;
 }
 
+.control-section-title {
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);

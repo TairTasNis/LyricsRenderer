@@ -114,6 +114,14 @@ export interface AnimationConfig {
   coverScale: number;
   titleScale: number;
   artistScale: number;
+  rowGapPx: number;
+  lineHeightMult: number;
+  bgVocalGapPx: number;
+  bgVocalScale: number;
+  romanGapPx: number;
+  coverMetaGapPx: number;
+  titleArtistGapPx: number;
+  columnsGapScale: number;
   textAlign: LyricsAlign;
   metaAlign: LyricsAlign;
   showCover: boolean;
@@ -156,6 +164,14 @@ export const DEFAULT_ANIMATION_CONFIG: AnimationConfig = {
   coverScale: 100,
   titleScale: 100,
   artistScale: 100,
+  rowGapPx: 13,
+  lineHeightMult: 1.4,
+  bgVocalGapPx: -2,
+  bgVocalScale: 68,
+  romanGapPx: 1,
+  coverMetaGapPx: 26,
+  titleArtistGapPx: 8,
+  columnsGapScale: 100,
   textAlign: 'left',
   metaAlign: 'left',
   showCover: true,

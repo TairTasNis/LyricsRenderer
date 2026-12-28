@@ -27,6 +27,13 @@ fn default_mode() -> String { "letter".to_string() }
 fn default_font() -> String { "Manrope".to_string() }
 fn default_align() -> String { "left".to_string() }
 fn default_100() -> f32 { 100.0 }
+fn default_row_gap() -> f32 { 13.0 }
+fn default_line_height() -> f32 { 1.4 }
+fn default_bg_gap() -> f32 { -2.0 }
+fn default_bg_scale() -> f32 { 68.0 }
+fn default_roman_gap() -> f32 { 1.0 }
+fn default_cover_meta_gap() -> f32 { 26.0 }
+fn default_title_artist_gap() -> f32 { 8.0 }
 fn default_45() -> f32 { 45.0 }
 fn default_640() -> f32 { 640.0 }
 fn default_past_min_op() -> f32 { 0.16 }
@@ -52,6 +59,22 @@ pub struct AnimationConfig {
     pub title_scale: f32,
     #[serde(default = "default_100")]
     pub artist_scale: f32,
+    #[serde(default = "default_row_gap")]
+    pub row_gap_px: f32,
+    #[serde(default = "default_line_height")]
+    pub line_height_mult: f32,
+    #[serde(default = "default_bg_gap")]
+    pub bg_vocal_gap_px: f32,
+    #[serde(default = "default_bg_scale")]
+    pub bg_vocal_scale: f32,
+    #[serde(default = "default_roman_gap")]
+    pub roman_gap_px: f32,
+    #[serde(default = "default_cover_meta_gap")]
+    pub cover_meta_gap_px: f32,
+    #[serde(default = "default_title_artist_gap")]
+    pub title_artist_gap_px: f32,
+    #[serde(default = "default_100")]
+    pub columns_gap_scale: f32,
     #[serde(default = "default_align")]
     pub text_align: String, // "left" | "center" | "right"
     #[serde(default = "default_align")]
@@ -745,6 +768,10 @@ fn layout_and_bake_rows(
     med_font: &FontArc,
     px_size: f32,
     ascent: f32,
+    line_height_mult: f32,
+    bg_vocal_scale: f32,
+    bg_vocal_gap_px: f32,
+    roman_gap_px: f32,
     max_width: f32,
     default_align: &str,
     pad_v: f32,
@@ -754,11 +781,11 @@ fn layout_and_bake_rows(
 ) -> BakedLayout {
     let scale = css_px_scale(bold_font, px_size);
     let scaled = bold_font.as_scaled(scale);
-    let line_height = px_size * 1.4;
+    let line_height = px_size * line_height_mult.clamp(1.0, 2.0);
     let letter_spacing = -0.9 * (px_size / 42.0);
     let space_adv = scaled.h_advance(bold_font.glyph_id(' '));
 
-    let bg_px_size = (px_size * 0.68).max(11.0);
+    let bg_px_size = (px_size * (bg_vocal_scale.clamp(45.0, 100.0) / 100.0)).max(11.0);
     let bg_scale = css_px_scale(bold_font, bg_px_size);
     let bg_scaled = bold_font.as_scaled(bg_scale);
     let bg_line_height = bg_px_size * 1.32;
@@ -1003,13 +1030,13 @@ fn layout_and_bake_rows(
                 }
 
                 let eff_pad_v = if main_lines == 0 && bg_lines > 0 {
-                    (pad_v * 0.65).max(4.0 * scale_factor)
+                    (pad_v * 0.65).max(0.0)
                 } else {
                     pad_v
                 };
-                // Tight spacing right under the main vocal line!
+                // Configurable gap between main vocal line and background vocal sub-line
                 let bg_top_y = if main_lines > 0 {
-                    pad_v + main_lines as f32 * line_height - 2.0 * scale_factor
+                    pad_v + main_lines as f32 * line_height + bg_vocal_gap_px * scale_factor
                 } else {
                     eff_pad_v
                 };
@@ -1046,7 +1073,7 @@ fn layout_and_bake_rows(
                     pad_v + main_lines.max(1) as f32 * line_height
                 };
 
-                let roman_top_y = after_vocals_y + 1.0 * scale_factor;
+                let roman_top_y = after_vocals_y + roman_gap_px * scale_factor;
                 for (ri, rline) in wrapped_roman.into_iter().enumerate() {
                     let rw = rline
                         .last()
@@ -1719,6 +1746,8 @@ fn bake_left_column_overlay(
     show_artist: bool,
     title_scale: f32,
     artist_scale: f32,
+    cover_meta_gap_px: f32,
+    title_artist_gap_px: f32,
     meta_align: &str,
     scale_factor: f32,
 ) -> StaticOverlay {
@@ -1739,8 +1768,8 @@ fn bake_left_column_overlay(
     let artist_str = if show_artist { artist.trim() } else { "" };
     let title_h = measure_wrapped_text_height(bold_font, title_str, title_px, 1.32, meta_w);
     let artist_h = measure_wrapped_text_height(med_font, artist_str, artist_px, 1.45, meta_w);
-    let cov_gap = if show_cover && (title_h > 0.0 || artist_h > 0.0) { 26.0 * scale_factor } else { 0.0 };
-    let ta_gap = if title_h > 0.0 && artist_h > 0.0 { 8.0 * scale_factor } else { 0.0 };
+    let cov_gap = if show_cover && (title_h > 0.0 || artist_h > 0.0) { cover_meta_gap_px.max(0.0) * scale_factor } else { 0.0 };
+    let ta_gap = if title_h > 0.0 && artist_h > 0.0 { title_artist_gap_px.max(0.0) * scale_factor } else { 0.0 };
 
     let total_left_h = card_size as f32 + cov_gap + title_h + ta_gap + artist_h;
     let block_x = (left_col_x + (left_col_w - meta_w) * 0.5).round() as i32;
@@ -1850,6 +1879,8 @@ fn bake_portrait_header_overlay(
     show_artist: bool,
     title_scale: f32,
     artist_scale: f32,
+    cover_meta_gap_px: f32,
+    title_artist_gap_px: f32,
     meta_align: &str,
     scale_factor: f32,
 ) -> (StaticOverlay, f32) {
@@ -1863,7 +1894,7 @@ fn bake_portrait_header_overlay(
     let sh_pad = (28.0 * scale_factor).round() as i32;
     let sh_off_y = (10.0 * scale_factor).round() as i32;
 
-    let text_gap = if show_cover && card_size > 0 { (24.0 * scale_factor).round() as i32 } else { 0 };
+    let text_gap = if show_cover && card_size > 0 { (cover_meta_gap_px.max(0.0) * scale_factor).round() as i32 } else { 0 };
     let text_abs_x = card_x + card_size as i32 + text_gap;
     let text_max_w = ((fw as f32 - pad_x) - text_abs_x as f32).max(120.0 * scale_factor);
 
@@ -1873,7 +1904,7 @@ fn bake_portrait_header_overlay(
     let artist_str = if show_artist { artist.trim() } else { "" };
     let title_h = measure_wrapped_text_height(bold_font, title_str, title_px, 1.24, text_max_w);
     let artist_h = measure_wrapped_text_height(med_font, artist_str, artist_px, 1.30, text_max_w);
-    let ta_gap = if title_h > 0.0 && artist_h > 0.0 { 4.0 * scale_factor } else { 0.0 };
+    let ta_gap = if title_h > 0.0 && artist_h > 0.0 { title_artist_gap_px.max(0.0) * scale_factor } else { 0.0 };
     let block_h = title_h + ta_gap + artist_h;
     let header_h = (card_size as f32).max(block_h);
 
@@ -2794,7 +2825,7 @@ fn render_frame(
             let mh = (row.height.ceil() as i32 + pad * 2).max(4) as usize;
             let mut mask = vec![0u8; mw * mh];
             let x_start = cx;
-            let pad_v = 13.0 * scale_factor;
+            let pad_v = cfg.row_gap_px.max(0.0) * scale_factor;
             for ch in label.chars() {
                 if let Some(g) = baked.glyphs.get(&ch) {
                     let gx0 = pad + (cx - x_start).round() as i32 + g.min_x;
@@ -3030,7 +3061,8 @@ where
         (0.0, 0.0, pad_x, (w as f32) - pad_x * 2.0)
     } else if has_meta {
         let pad_x = ((w as f32) * 0.05).clamp(30.0 * scale_factor, 88.0 * scale_factor);
-        let gap = ((w as f32) * 0.055).clamp(28.0 * scale_factor, 96.0 * scale_factor);
+        let base_gap = ((w as f32) * 0.055).clamp(28.0 * scale_factor, 96.0 * scale_factor);
+        let gap = (base_gap * (config.columns_gap_scale.clamp(0.0, 220.0) / 100.0)).min((w as f32) * 0.25);
         let inner = (w as f32) - pad_x * 2.0 - gap;
         let left_weight = if config.show_cover {
             (0.87 + ((config.cover_scale - 100.0).max(0.0) / 100.0) * 0.18).min(1.05)
@@ -3053,7 +3085,8 @@ where
     };
     let px_size = (base_px * (config.text_scale / 100.0)).max(14.0);
     let scaled_font = bold_font.as_scaled(css_px_scale(&bold_font, px_size));
-    let line_height = px_size * 1.4;
+    let line_height_mult = config.line_height_mult.clamp(1.0, 2.0);
+    let line_height = px_size * line_height_mult;
     let font_h = scaled_font.ascent() - scaled_font.descent();
     let ascent = (line_height - font_h) * 0.5 + scaled_font.ascent();
 
@@ -3077,7 +3110,7 @@ where
         .find(|c| matches!(c.kind, CueKind::Lyrics { .. }))
         .map(|c| c.end_s + offset_s)
         .unwrap_or(30.0);
-    let pad_v = 13.0 * scale_factor;
+    let pad_v = config.row_gap_px.max(0.0) * scale_factor;
     let top_pad = 64.0 * scale_factor;
     let baked = layout_and_bake_rows(
         &cues,
@@ -3085,6 +3118,10 @@ where
         &med_font,
         px_size,
         ascent,
+        line_height_mult,
+        config.bg_vocal_scale,
+        config.bg_vocal_gap_px,
+        config.roman_gap_px,
         lyrics_w,
         resolved_align,
         pad_v,
@@ -3121,6 +3158,8 @@ where
                 config.show_artist,
                 config.title_scale,
                 config.artist_scale,
+                config.cover_meta_gap_px,
+                config.title_artist_gap_px,
                 resolved_meta_align,
                 scale_factor,
             );
@@ -3141,6 +3180,8 @@ where
                 config.show_artist,
                 config.title_scale,
                 config.artist_scale,
+                config.cover_meta_gap_px,
+                config.title_artist_gap_px,
                 resolved_meta_align,
                 scale_factor,
             );
@@ -3583,6 +3624,14 @@ mod tests {
             cover_scale: 100.0,
             title_scale: 100.0,
             artist_scale: 100.0,
+            row_gap_px: 13.0,
+            line_height_mult: 1.4,
+            bg_vocal_gap_px: -2.0,
+            bg_vocal_scale: 68.0,
+            roman_gap_px: 1.0,
+            cover_meta_gap_px: 26.0,
+            title_artist_gap_px: 8.0,
+            columns_gap_scale: 100.0,
             text_align: "left".into(),
             meta_align: "left".into(),
             show_cover: true,

@@ -949,7 +949,8 @@ export function LyricsStudio({
       lyricsW = previewW - padX * 2;
     } else if (hasMeta) {
       const padX = Math.max(30 * scaleFactor, Math.min(88 * scaleFactor, previewW * 0.05));
-      const gap = Math.max(28 * scaleFactor, Math.min(96 * scaleFactor, previewW * 0.055));
+      const baseGap = Math.max(28 * scaleFactor, Math.min(96 * scaleFactor, previewW * 0.055));
+      const gap = Math.min(previewW * 0.25, baseGap * (Math.max(0, Math.min(220, config.columnsGapScale)) / 100));
       const inner = previewW - padX * 2 - gap;
       const leftWeight = config.showCover
         ? Math.min(1.05, 0.87 + (Math.max(0, config.coverScale - 100) / 100) * 0.18)
@@ -969,7 +970,7 @@ export function LyricsStudio({
     const pxSize = Math.max(10, basePx * (config.textScale / 100));
     const fontStr = `800 ${pxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
 
-    const bgPxSize = Math.max(9, pxSize * 0.68);
+    const bgPxSize = Math.max(9, pxSize * (Math.max(45, Math.min(100, config.bgVocalScale)) / 100));
     const bgFontStr = `800 ${bgPxSize}px "${config.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
 
     const romanPxSize = Math.max(8, pxSize * 0.48);
@@ -989,9 +990,10 @@ export function LyricsStudio({
     const firstLyricT = firstLyricCue ? firstLyricCue.startS + offsetS : 0;
     const lastLyricEndT = lastLyricCue ? lastLyricCue.endS + offsetS : 30;
     const hasAnyDuet = cues.some((c) => !c.isCountdown && c.isDuetRight);
-    const padV = 13 * scaleFactor;
+    const padV = Math.max(0, config.rowGapPx) * scaleFactor;
     const topPad = 64 * scaleFactor;
-    const lineHeight = pxSize * 1.4;
+    const lineHeightMult = Math.max(1.0, Math.min(2.0, config.lineHeightMult));
+    const lineHeight = pxSize * lineHeightMult;
     const letterSpacing = -0.9 * (pxSize / 42);
     ctx.font = fontStr;
     const spaceAdv = ctx.measureText(' ').width;
@@ -1163,8 +1165,8 @@ export function LyricsStudio({
         for (const lt of rline) flat.push({ ...lt, x: lt.x + xOff, y });
       }
 
-      const effPadV = mainLines === 0 && bgLines > 0 ? Math.max(4 * scaleFactor, padV * 0.65) : padV;
-      const bgTopY = mainLines > 0 ? padV + mainLines * lineHeight - 2 * scaleFactor : effPadV;
+      const effPadV = mainLines === 0 && bgLines > 0 ? Math.max(0, padV * 0.65) : padV;
+      const bgTopY = mainLines > 0 ? padV + mainLines * lineHeight + config.bgVocalGapPx * scaleFactor : effPadV;
 
       ctx.font = bgFontStr;
       for (let ri = 0; ri < bgLines; ri++) {
@@ -1188,7 +1190,7 @@ export function LyricsStudio({
             ? effPadV + bgLines * bgLineHeight
             : padV + Math.max(1, mainLines) * lineHeight;
 
-      const romanTopY = afterVocalsY + 1 * scaleFactor;
+      const romanTopY = afterVocalsY + config.romanGapPx * scaleFactor;
       ctx.font = romanFontStr;
       for (let ri = 0; ri < romanLines; ri++) {
         const rline = wrappedRoman[ri];
@@ -1250,6 +1252,12 @@ export function LyricsStudio({
     config.fontFamily,
     config.textScale,
     config.coverScale,
+    config.rowGapPx,
+    config.lineHeightMult,
+    config.bgVocalGapPx,
+    config.bgVocalScale,
+    config.romanGapPx,
+    config.columnsGapScale,
     config.textAlign,
     config.showCover,
     config.showTitle,
@@ -1427,7 +1435,7 @@ export function LyricsStudio({
               : 0;
             const radius = Math.min(16 * scaleFactor, miniCard * 0.22);
 
-            const textGap = cfg.showCover && miniCard > 0 ? 24 * scaleFactor : 0;
+            const textGap = cfg.showCover && miniCard > 0 ? Math.max(0, cfg.coverMetaGapPx) * scaleFactor : 0;
             const textX = padX + miniCard + textGap;
             const textMaxW = Math.max(100 * scaleFactor, w - padX - textX);
             const titlePx = Math.max(10, 30 * (cfg.titleScale / 100) * scaleFactor);
@@ -1439,7 +1447,7 @@ export function LyricsStudio({
             const titleH = titleText ? wrapStaticLines(ctx, titleText, textMaxW).length * titlePx * 1.24 : 0;
             ctx.font = `500 ${artistPx}px ${metaFontStack}`;
             const artistH = artistText ? wrapStaticLines(ctx, artistText, textMaxW).length * artistPx * 1.3 : 0;
-            const taGap = titleH > 0 && artistH > 0 ? 4 * scaleFactor : 0;
+            const taGap = titleH > 0 && artistH > 0 ? Math.max(0, cfg.titleArtistGapPx) * scaleFactor : 0;
             const blockH = titleH + taGap + artistH;
             const headerH = Math.max(miniCard, blockH);
 
@@ -1543,8 +1551,8 @@ export function LyricsStudio({
             const titleH = titleText ? wrapStaticLines(ctx, titleText, metaW).length * titlePx * 1.32 : 0;
             ctx.font = `500 ${artistPx}px ${metaFontStack}`;
             const artistH = artistText ? wrapStaticLines(ctx, artistText, metaW).length * artistPx * 1.45 : 0;
-            const covGap = cfg.showCover && (titleH > 0 || artistH > 0) ? 26 * scaleFactor : 0;
-            const taGap = titleH > 0 && artistH > 0 ? 8 * scaleFactor : 0;
+            const covGap = cfg.showCover && (titleH > 0 || artistH > 0) ? Math.max(0, cfg.coverMetaGapPx) * scaleFactor : 0;
+            const taGap = titleH > 0 && artistH > 0 ? Math.max(0, cfg.titleArtistGapPx) * scaleFactor : 0;
             const totalLeftH = cardPx + covGap + titleH + taGap + artistH;
 
             const cardX = leftColX + (leftColW - cardPx) * 0.5;
@@ -1630,7 +1638,7 @@ export function LyricsStudio({
             const pBlur = EASE(sinceActiveChange / 0.5);
             const pScale = EASE_OUT(sinceActiveChange / 0.5);
 
-            const lineHeight = pxSize * 1.4;
+            const lineHeight = pxSize * Math.max(1.0, Math.min(2.0, cfg.lineHeightMult));
             ctx.font = fontStr;
             ctx.textBaseline = 'alphabetic';
             const metrics = ctx.measureText('Нg');
@@ -1727,7 +1735,7 @@ export function LyricsStudio({
                       : effLyricsX;
                 ctx.globalAlpha = rowOpacity * viewportFade;
                 ctx.fillStyle = '#ffffff';
-                ctx.fillText(label, lx, screenY + 13 * scaleFactor + ascent);
+                ctx.fillText(label, lx, screenY + Math.max(0, cfg.rowGapPx) * scaleFactor + ascent);
               } else {
                 const unsungBase = op0 * 0.55 + (0.29 - op0 * 0.55) * pOp;
                 const romanActiveAlpha = op0 * 0.55 * 0.62 + (0.68 - op0 * 0.55 * 0.62) * pOp;
@@ -2437,6 +2445,100 @@ export function LyricsStudio({
                     onChange={(v) => update('artistScale', v)}
                   />
                 )}
+
+                <div className="control-section-title">Отступы и интервалы</div>
+
+                <SliderControl
+                  label="Расстояние между строками"
+                  value={config.rowGapPx}
+                  min={0}
+                  max={48}
+                  step={1}
+                  display={`${config.rowGapPx} px`}
+                  onChange={(v) => update('rowGapPx', v)}
+                />
+
+                <SliderControl
+                  label="Межстрочный интервал"
+                  value={config.lineHeightMult}
+                  min={1.0}
+                  max={2.0}
+                  step={0.05}
+                  display={`${config.lineHeightMult.toFixed(2)}×`}
+                  onChange={(v) => update('lineHeightMult', v)}
+                />
+
+                {config.splitBgVocals && (
+                  <>
+                    <SliderControl
+                      label="Отступ до бэк-вокала"
+                      value={config.bgVocalGapPx}
+                      min={-12}
+                      max={32}
+                      step={1}
+                      display={`${config.bgVocalGapPx > 0 ? '+' : ''}${config.bgVocalGapPx} px`}
+                      onChange={(v) => update('bgVocalGapPx', v)}
+                    />
+                    <SliderControl
+                      label="Размер бэк-вокала"
+                      value={config.bgVocalScale}
+                      min={45}
+                      max={100}
+                      step={2}
+                      display={`${config.bgVocalScale}%`}
+                      onChange={(v) => update('bgVocalScale', v)}
+                    />
+                  </>
+                )}
+
+                {config.showRomanization && (
+                  <SliderControl
+                    label="Отступ до транскрипции"
+                    value={config.romanGapPx}
+                    min={-8}
+                    max={28}
+                    step={1}
+                    display={`${config.romanGapPx > 0 ? '+' : ''}${config.romanGapPx} px`}
+                    onChange={(v) => update('romanGapPx', v)}
+                  />
+                )}
+
+                {config.showCover && (config.showTitle || config.showArtist) && (
+                  <SliderControl
+                    label="Отступ от обложки до названия"
+                    value={config.coverMetaGapPx}
+                    min={0}
+                    max={72}
+                    step={2}
+                    display={`${config.coverMetaGapPx} px`}
+                    onChange={(v) => update('coverMetaGapPx', v)}
+                  />
+                )}
+
+                {config.showTitle && config.showArtist && (
+                  <SliderControl
+                    label="Отступ между названием и автором"
+                    value={config.titleArtistGapPx}
+                    min={0}
+                    max={40}
+                    step={1}
+                    display={`${config.titleArtistGapPx} px`}
+                    onChange={(v) => update('titleArtistGapPx', v)}
+                  />
+                )}
+
+                {(config.showCover || config.showTitle || config.showArtist) &&
+                  config.width >= config.height && (
+                    <SliderControl
+                      label="Отступ между обложкой и текстом"
+                      value={config.columnsGapScale}
+                      min={0}
+                      max={220}
+                      step={5}
+                      display={`${config.columnsGapScale}%`}
+                      onChange={(v) => update('columnsGapScale', v)}
+                    />
+                  )}
               </>
             )}
 
