@@ -843,29 +843,34 @@ export function LyricsStudio({
                 ctx.fillStyle = '#ffffff';
                 ctx.fillText(label, lx, screenY + 13 * scaleFactor + ascent);
               } else {
+                const unsungBase = op0 * 0.55 + (0.29 - op0 * 0.55) * pOp;
+                const inactiveEff0 = prevActive < 0 || i > prevActive ? op0 * 0.55 : op0;
+                const inactiveEff1 = isPast ? op1 : op1 * 0.55;
+                const inactiveEffOpacity = inactiveEff0 + (inactiveEff1 - inactiveEff0) * pOp;
+
                 for (const lt of row.letters) {
                   const wordSpan = Math.max(0.001, lt.wordEndS - lt.wordStartS);
                   const wProg = Math.max(0, Math.min(1, (timeS - lt.wordStartS) / wordSpan));
                   const isWordSinging = isActive && timeS >= lt.wordStartS && timeS < lt.wordEndS;
 
-                  let letterAlpha = 1;
+                  let finalAlpha = rowOpacity;
                   let liftY = 0;
                   let addGlow = false;
 
-                  if (mode === 'line' || isPast) {
-                    letterAlpha = 1;
+                  if (mode === 'line') {
+                    finalAlpha = rowOpacity;
                   } else if (!isActive) {
-                    letterAlpha = 0.55;
+                    finalAlpha = inactiveEffOpacity;
                   } else if (mode === 'word') {
                     if (timeS >= lt.wordStartS) {
                       const wp = EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.14));
-                      letterAlpha = 0.29 + 0.71 * wp;
+                      finalAlpha = unsungBase + (1 - unsungBase) * wp;
                     } else {
-                      letterAlpha = 0.29;
+                      finalAlpha = unsungBase;
                     }
                     if (isWordSinging) {
                       liftY = -2.0 * scaleFactor * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3));
-                      addGlow = letterAlpha > 0.45;
+                      addGlow = finalAlpha > 0.45;
                     }
                   } else {
                     // "letter": illuminate & smoothly lift ONLY the individual letter being sung!
@@ -873,7 +878,7 @@ export function LyricsStudio({
                     const litPos = timeS < lt.wordStartS ? 0 : wProg * count + 0.35;
                     const tLit = Math.max(0, Math.min(1, litPos - lt.letterIdx));
                     const smooth = tLit * tLit * (3 - 2 * tLit);
-                    letterAlpha = 0.29 + 0.71 * smooth;
+                    finalAlpha = unsungBase + (1 - unsungBase) * smooth;
 
                     const slot = wordSpan / count;
                     const lStart = lt.wordStartS + lt.letterIdx * slot;
@@ -882,7 +887,7 @@ export function LyricsStudio({
                     if (u > 0 && u < 1) {
                       const arch = Math.max(0, Math.sin(Math.PI * Math.pow(u, 0.72)));
                       liftY = -3.2 * scaleFactor * arch;
-                      addGlow = letterAlpha > 0.45;
+                      addGlow = finalAlpha > 0.45;
                     }
                   }
 
@@ -894,7 +899,7 @@ export function LyricsStudio({
                     ctx.shadowBlur = 0;
                   }
 
-                  ctx.globalAlpha = Math.max(0, Math.min(1, rowOpacity * letterAlpha));
+                  ctx.globalAlpha = Math.max(0, Math.min(1, finalAlpha));
                   ctx.fillStyle = '#ffffff';
                   ctx.fillText(lt.ch, lyricsX + lt.x, screenY + lt.y + ascent + liftY);
                 }

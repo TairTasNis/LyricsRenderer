@@ -1587,10 +1587,18 @@ fn render_frame_rgb(
         // FAST PATH for ALL inactive rows (or line-mode active row):
         // Uses pre-baked 1-channel blur pyramid -> ZERO glyph rasterization, ZERO blur per frame!
         if !is_active || mode == "line" {
-            let eff_opacity = if is_past || mode == "line" {
+            let eff_opacity = if mode == "line" {
                 row_opacity
             } else {
-                row_opacity * 0.55
+                // Smoothly blend effective row opacity so upcoming (op * 0.55 ≈ 0.294) and
+                // past (1.0 -> op) NEVER snap when `active` changes!
+                let eff0 = if prev_active < 0 || (i as isize) > prev_active {
+                    op0 * 0.55
+                } else {
+                    op0
+                };
+                let eff1 = if is_past { op1 } else { op1 * 0.55 };
+                eff0 + (eff1 - eff0) * p_op
             };
             let blur_idx = (row_blur.round() as usize).min(row.blur_masks.len() - 1);
             blit_white_alpha_rgb(
@@ -1602,6 +1610,9 @@ fn render_frame_rgb(
         }
 
         // ACTIVE ROW in "letter" / "word" mode: dynamic 1-channel alpha painting!
+        // Seamless transition from upcoming effective opacity (op0 * 0.55 ≈ 0.294) to unsung 0.29:
+        // ZERO dark dip or opacity snap when the line starts before the first letter lights up!
+        let unsung_base = (op0 * 0.55) + (0.29 - op0 * 0.55) * p_op;
         let mw = row.mask_w;
         let mh = row.mask_h;
         let mut mask = vec![0u8; mw * mh];
@@ -1619,9 +1630,9 @@ fn render_frame_rgb(
                     let wp = CubicBezier::EASE_OUT
                         .eval(((time_s - lt.word_start_s) / 0.14).clamp(0.0, 1.0))
                         as f32;
-                    0.29 + 0.71 * wp
+                    unsung_base + (1.0 - unsung_base) * wp
                 } else {
-                    0.29
+                    unsung_base
                 };
                 let lift = if is_word_singing {
                     let lp = CubicBezier::EASE_OUT
@@ -1642,7 +1653,7 @@ fn render_frame_rgb(
                 };
                 let t_lit = (lit_pos - lt.letter_idx as f64).clamp(0.0, 1.0) as f32;
                 let smooth = t_lit * t_lit * (3.0 - 2.0 * t_lit);
-                let alpha = 0.29 + 0.71 * smooth;
+                let alpha = unsung_base + (1.0 - unsung_base) * smooth;
 
                 let slot = word_span / count;
                 let l_start = lt.word_start_s + (lt.letter_idx as f64) * slot;
@@ -1693,7 +1704,7 @@ fn render_frame_rgb(
             blit_white_alpha_rgb(
                 &mut frame, w, h, &blurred_glow, mw, mh,
                 dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
-                row_scale, row_opacity * 0.34,
+                row_scale, 0.34,
             );
         }
 
@@ -1702,13 +1713,13 @@ fn render_frame_rgb(
             blit_white_alpha_rgb(
                 &mut frame, w, h, &blurred, mw, mh,
                 dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
-                row_scale, row_opacity,
+                row_scale, 1.0,
             );
         } else {
             blit_white_alpha_rgb(
                 &mut frame, w, h, &mask, mw, mh,
                 dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
-                row_scale, row_opacity,
+                row_scale, 1.0,
             );
         }
     }
