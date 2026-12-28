@@ -1,3 +1,4 @@
+mod ilve;
 pub mod fonts;
 pub mod link_resolver;
 pub mod lyrics;
@@ -229,6 +230,7 @@ fn cancel_render(state: State<'_, AppState>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    ilve::authorize("lyrics");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -242,6 +244,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ilve::ilve_update,
+            ilve::ilve_show,
             search_lyrics,
             resolve_track_link,
             search_yt_tracks,
