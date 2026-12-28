@@ -342,6 +342,15 @@ fn load_fonts(family: &str) -> (FontArc, FontArc) {
     (manrope_bold, manrope_med)
 }
 
+/// Convert CSS `font-size` (units_per_em) to `ab_glyph::PxScale` (ascent - descent)
+/// so Rust renders 100% pixel-identical glyph sizes to HTML5 Canvas / CSS!
+#[inline]
+fn css_px_scale(font: &FontArc, css_px: f32) -> PxScale {
+    let upem = font.units_per_em().unwrap_or(1000.0);
+    let h = font.height_unscaled();
+    PxScale::from(css_px * (h / upem))
+}
+
 fn layout_cues(
     cues: &[Cue],
     font: &FontArc,
@@ -351,7 +360,7 @@ fn layout_cues(
     pad_v: f32,
     top_pad: f32,
 ) -> Vec<LayoutRow> {
-    let scale = PxScale::from(px_size);
+    let scale = css_px_scale(font, px_size);
     let scaled = font.as_scaled(scale);
     let line_height = px_size * 1.4; // Exact TesifyV2 `line-height: 1.4`!
     let letter_spacing = -0.9 * (px_size / 42.0); // Exact TesifyV2 `letter-spacing: -.9px`!
@@ -450,7 +459,7 @@ fn layout_cues(
 }
 
 fn cache_glyph_for(font: &FontArc, px_size: f32, ch: char) -> Option<CachedGlyph> {
-    let scale = PxScale::from(px_size);
+    let scale = css_px_scale(font, px_size);
     let glyph = font.glyph_id(ch).with_scale(scale);
     let outlined = font.outline_glyph(glyph)?;
     let bounds = outlined.px_bounds();
@@ -573,9 +582,11 @@ fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
 }
 
 struct CoverAssets {
-    /// Pre-saturated & blurred square texture for the 3 orbiting TesifyV2 background layers!
+    /// Pre-saturated & feathered-blur square texture (padded with transparent border so blur fades smoothly to alpha=0, ZERO hard edges!)
     orbit_tex: Vec<u8>,
     orbit_size: usize,
+    /// Ratio of total padded texture size to inner cover content size (e.g. 256 / 160 = 1.6)
+    orbit_pad_ratio: f32,
     /// Crisp rounded square cover for the left column (if show_cover = true)
     card_rgba: Vec<u8>,
     card_size: usize,
@@ -603,32 +614,49 @@ fn load_cover_assets(cover_path: Option<&str>, card_px: usize) -> Option<CoverAs
     );
     let card_rgba = card_img.into_raw();
 
-    // 2. Orbit background texture: 160x160 + saturate(1.65) + heavy blur(18px on 160px ≈ blur(60px) on 1080p)
-    let orbit_size = 160usize;
-    let mut orbit_tex = image::imageops::resize(
+    // 2. Exact TesifyV2 `.lyrics-background-orbit > img { filter: blur(60px) saturate(1.65); }`
+    // Place inner 160x160 saturated cover inside a 256x256 transparent-padded canvas
+    // and blur ALL 4 channels (RGBA) with 3-pass Gaussian blur so the outer boundary
+    // feathers seamlessly into transparency — ZERO hard diagonal rectangle cuts!
+    let inner_size = 160usize;
+    let pad = 48usize;
+    let orbit_size = inner_size + pad * 2; // 256x256
+    let inner_rgba = image::imageops::resize(
         &cropped,
-        orbit_size as u32,
-        orbit_size as u32,
+        inner_size as u32,
+        inner_size as u32,
         image::imageops::FilterType::Triangle,
     )
     .into_raw();
 
-    // Exact CSS `saturate(1.65)`
-    for px in orbit_tex.chunks_exact_mut(4) {
-        let r = px[0] as f32;
-        let g = px[1] as f32;
-        let b = px[2] as f32;
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        px[0] = (lum + (r - lum) * 1.65).clamp(0.0, 255.0) as u8;
-        px[1] = (lum + (g - lum) * 1.65).clamp(0.0, 255.0) as u8;
-        px[2] = (lum + (b - lum) * 1.65).clamp(0.0, 255.0) as u8;
-        px[3] = 255;
+    let mut orbit_tex = vec![0u8; orbit_size * orbit_size * 4];
+    for y in 0..inner_size {
+        for x in 0..inner_size {
+            let sidx = (y * inner_size + x) * 4;
+            let r = inner_rgba[sidx] as f32;
+            let g = inner_rgba[sidx + 1] as f32;
+            let b = inner_rgba[sidx + 2] as f32;
+            // Exact CSS `saturate(1.65)`
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let didx = ((y + pad) * orbit_size + (x + pad)) * 4;
+            orbit_tex[didx] = (lum + (r - lum) * 1.65).clamp(0.0, 255.0) as u8;
+            orbit_tex[didx + 1] = (lum + (g - lum) * 1.65).clamp(0.0, 255.0) as u8;
+            orbit_tex[didx + 2] = (lum + (b - lum) * 1.65).clamp(0.0, 255.0) as u8;
+            orbit_tex[didx + 3] = 255;
+        }
     }
-    blur_rgba(&mut orbit_tex, orbit_size, orbit_size, 14.0);
+
+    // 3-pass box blur (radius 18 on 160px inner ≈ exact CSS `blur(60px)` on 1080p!)
+    let mut tmp = vec![0u8; orbit_tex.len()];
+    for _ in 0..3 {
+        box_blur_h(&orbit_tex, &mut tmp, orbit_size, orbit_size, 18);
+        box_blur_v(&tmp, &mut orbit_tex, orbit_size, orbit_size, 18);
+    }
 
     Some(CoverAssets {
         orbit_tex,
         orbit_size,
+        orbit_pad_ratio: orbit_size as f32 / inner_size as f32,
         card_rgba,
         card_size: card_px,
     })
@@ -736,6 +764,7 @@ fn draw_orbit_layer(
     fh: usize,
     tex: &[u8],
     ts: usize,
+    pad_ratio: f32,
     box_left_pct: f32,
     box_top_pct: f32,
     box_w_pct: f32,
@@ -753,6 +782,9 @@ fn draw_orbit_layer(
     let bh = box_h_pct * h_f;
     let cx = (box_left_pct * w_f) + bw * 0.5 + tx_pct * bw;
     let cy = (box_top_pct * h_f) + bh * 0.5 + ty_pct * bh;
+    // Scale by pad_ratio so inner 160x160 maps 1:1 to bw*bh and 48px blur halo feathers smoothly outside!
+    let eff_bw = bw * pad_ratio;
+    let eff_bh = bh * pad_ratio;
     let eff_scale = scale * 1.15; // img has `transform: scale(1.15)`
     let inv_s = 1.0 / eff_scale;
     let rad = -rot_deg.to_radians();
@@ -766,17 +798,46 @@ fn draw_orbit_layer(
             let dx = x as f32 - cx;
             let lx = (dx * cos_r - dy * sin_r) * inv_s;
             let ly = (dx * sin_r + dy * cos_r) * inv_s;
-            let u = (lx / bw) + 0.5;
-            let v = (ly / bh) + 0.5;
+            let u = (lx / eff_bw) + 0.5;
+            let v = (ly / eff_bh) + 0.5;
             if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                 continue;
             }
-            let sx = (u * tsm1) as usize;
-            let sy = (v * tsm1) as usize;
-            let tidx = (sy * ts + sx) * 4;
-            let sr = tex[tidx] as f32 / 255.0;
-            let sg = tex[tidx + 1] as f32 / 255.0;
-            let sb = tex[tidx + 2] as f32 / 255.0;
+            // Bilinear sample premultiplied blurred texture (zero pixelation, smooth feathered edges!)
+            let fx_t = u * tsm1;
+            let fy_t = v * tsm1;
+            let x0 = fx_t as usize;
+            let y0 = fy_t as usize;
+            let x1 = (x0 + 1).min(ts - 1);
+            let y1 = (y0 + 1).min(ts - 1);
+            let wx = fx_t - x0 as f32;
+            let wy = fy_t - y0 as f32;
+            let w00 = (1.0 - wx) * (1.0 - wy);
+            let w10 = wx * (1.0 - wy);
+            let w01 = (1.0 - wx) * wy;
+            let w11 = wx * wy;
+
+            let i00 = (y0 * ts + x0) * 4;
+            let i10 = (y0 * ts + x1) * 4;
+            let i01 = (y1 * ts + x0) * 4;
+            let i11 = (y1 * ts + x1) * 4;
+
+            let sa = (tex[i00 + 3] as f32 * w00
+                + tex[i10 + 3] as f32 * w10
+                + tex[i01 + 3] as f32 * w01
+                + tex[i11 + 3] as f32 * w11)
+                / 255.0;
+            if sa <= 0.002 {
+                continue;
+            }
+            let pr = (tex[i00] as f32 * w00 + tex[i10] as f32 * w10 + tex[i01] as f32 * w01 + tex[i11] as f32 * w11) / 255.0;
+            let pg = (tex[i00 + 1] as f32 * w00 + tex[i10 + 1] as f32 * w10 + tex[i01 + 1] as f32 * w01 + tex[i11 + 1] as f32 * w11) / 255.0;
+            let pb = (tex[i00 + 2] as f32 * w00 + tex[i10 + 2] as f32 * w10 + tex[i01 + 2] as f32 * w01 + tex[i11 + 2] as f32 * w11) / 255.0;
+            // Unpremultiply for exact CSS mix-blend-mode math
+            let inv_sa = 1.0 / sa;
+            let sr = (pr * inv_sa).clamp(0.0, 1.0);
+            let sg = (pg * inv_sa).clamp(0.0, 1.0);
+            let sb = (pb * inv_sa).clamp(0.0, 1.0);
 
             let fidx = (y * fw + x) * 4;
             let dr = frame[fidx] as f32 / 255.0;
@@ -802,9 +863,10 @@ fn draw_orbit_layer(
                 }
             };
 
-            frame[fidx] = ((dr + (br - dr) * opacity) * 255.0).clamp(0.0, 255.0) as u8;
-            frame[fidx + 1] = ((dg + (bg - dg) * opacity) * 255.0).clamp(0.0, 255.0) as u8;
-            frame[fidx + 2] = ((db + (bb - db) * opacity) * 255.0).clamp(0.0, 255.0) as u8;
+            let eff_a = (opacity * sa).clamp(0.0, 1.0);
+            frame[fidx] = ((dr + (br - dr) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
+            frame[fidx + 1] = ((dg + (bg - dg) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
+            frame[fidx + 2] = ((db + (bb - db) * eff_a) * 255.0).clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -827,7 +889,7 @@ fn render_tesify_background(
         // Orbit 0: 24s alternate, drift-a (-6%,-5%,-14deg,1.1) -> (12%,8%,22deg,1.25), opacity 0.85
         let p0 = alternate_phase(t_s, 24.0, false) as f32;
         draw_orbit_layer(
-            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size,
+            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
             -0.15, -0.22, 1.15, 1.45,
             -0.06 + 0.18 * p0, -0.05 + 0.13 * p0, -14.0 + 36.0 * p0, 1.1 + 0.15 * p0,
             0.85, BlendMode::Normal,
@@ -835,7 +897,7 @@ fn render_tesify_background(
         // Orbit 1: 29s alternate, drift-b (8%,8%,20deg,1.0) -> (-16%,-10%,-25deg,1.2), opacity 0.60, screen
         let p1 = alternate_phase(t_s, 29.0, false) as f32;
         draw_orbit_layer(
-            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size,
+            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
             0.30, -0.05, 0.90, 1.30,
             0.08 - 0.24 * p1, 0.08 - 0.18 * p1, 20.0 - 45.0 * p1, 1.0 + 0.20 * p1,
             0.60, BlendMode::Screen,
@@ -843,7 +905,7 @@ fn render_tesify_background(
         // Orbit 2: 33s alternate-reverse, drift-a, opacity 0.55, soft-light
         let p2 = alternate_phase(t_s, 33.0, true) as f32;
         draw_orbit_layer(
-            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size,
+            &mut frame, w, h, &cov.orbit_tex, cov.orbit_size, cov.orbit_pad_ratio,
             -0.30, 0.30, 0.95, 1.20,
             -0.06 + 0.18 * p2, -0.05 + 0.13 * p2, -14.0 + 36.0 * p2, 1.1 + 0.15 * p2,
             0.55, BlendMode::SoftLight,
@@ -959,7 +1021,7 @@ fn draw_static_text_block(
     if text.trim().is_empty() {
         return y0;
     }
-    let scale = PxScale::from(px_size);
+    let scale = css_px_scale(font, px_size);
     let scaled = font.as_scaled(scale);
     let ascent = scaled.ascent();
     let lh = px_size * line_height_mult;
@@ -1173,9 +1235,9 @@ fn render_frame(
 
     // 2. Left column: Cover art + Title + Artist (when show_cover == true)
     if cfg.show_cover {
-        let card_size = cover.map(|c| c.card_size).unwrap_or((360.0 * scale_factor) as usize);
-        let title_px = (28.0 * scale_factor).max(16.0);
-        let artist_px = (17.0 * scale_factor).max(11.0);
+        let card_size = cover.map(|c| c.card_size).unwrap_or((390.0 * scale_factor) as usize);
+        let title_px = (28.0 * scale_factor).max(10.0);
+        let artist_px = (17.0 * scale_factor).max(8.0);
         let total_left_h = card_size as f32 + 26.0 * scale_factor + title_px * 1.5 + 8.0 * scale_factor + artist_px * 1.5;
         let card_x = (left_col_x + (left_col_w - card_size as f32) * 0.5).round() as i32;
         let card_y = (((h as f32) - total_left_h) * 0.5).max(40.0 * scale_factor).round() as i32;
@@ -1292,7 +1354,7 @@ fn render_frame(
                 (row.end_s - row.start_s.max(0.0)).ceil().max(0.0) as i64
             };
             let label = format!("{}:{:02}", rem / 60, rem % 60);
-            let scaled_f = bold_font.as_scaled(PxScale::from(px_size));
+            let scaled_f = bold_font.as_scaled(css_px_scale(bold_font, px_size));
             let rw: f32 = label.chars().map(|c| scaled_f.h_advance(bold_font.glyph_id(c))).sum();
             let mut cx = match resolved_align {
                 "center" => (lyrics_w - rw) * 0.5,
@@ -1478,8 +1540,11 @@ where
     // Exact TesifyV2 font size: `clamp(23px, 2.8vw, 42px) * (textScale / 100)` scaled to 1080p!
     let base_px = ((w as f32) * 0.028).clamp(23.0 * scale_factor, 44.0 * scale_factor);
     let px_size = (base_px * (config.text_scale / 100.0)).max(16.0);
-    let scaled_font = bold_font.as_scaled(PxScale::from(px_size));
-    let ascent = scaled_font.ascent();
+    let scaled_font = bold_font.as_scaled(css_px_scale(&bold_font, px_size));
+    let line_height = px_size * 1.4;
+    let font_h = scaled_font.ascent() - scaled_font.descent();
+    // Exact CSS half-leading vertical baseline inside `line-height: 1.4`!
+    let ascent = (line_height - font_h) * 0.5 + scaled_font.ascent();
 
     let offset_s = config.offset_ms as f64 / 1000.0;
     let cues = build_lyric_cues(lines, offset_s);
@@ -1488,8 +1553,11 @@ where
     let rows = layout_cues(&cues, &bold_font, px_size, lyrics_w, resolved_align, pad_v, top_pad);
     let glyphs = build_glyph_cache(&rows, &bold_font, px_size);
 
-    let card_px = ((390.0 * (config.cover_scale / 100.0) * scale_factor).min(left_col_w.max(200.0)))
-        .clamp(120.0, 520.0) as usize;
+    let max_cover_h = ((h as f32) - 285.0 * scale_factor).max(72.0 * scale_factor);
+    let card_px = ((390.0 * (config.cover_scale / 100.0) * scale_factor)
+        .min(left_col_w.max(200.0))
+        .min(max_cover_h))
+        .clamp(72.0, 560.0) as usize;
     let cover = load_cover_assets(cover_path, card_px);
 
     let base_bg = build_tesify_base_bg(w, h, config.animated_background);

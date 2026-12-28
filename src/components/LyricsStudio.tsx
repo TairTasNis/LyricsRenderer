@@ -352,7 +352,8 @@ export function LyricsStudio({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [title, artist, durationSec]);
 
-  // Load cover image + build pre-blurred saturated orbit texture (exact TesifyV2!)
+  // Load cover image + build padded feathered-blur orbit texture (exact TesifyV2 blur(60px) saturate(1.65)!)
+  // Drawing inner 160x160 centered inside a 256x256 transparent canvas eliminates ALL sharp diagonal edges!
   useEffect(() => {
     if (!audioInfo?.coverUrl) {
       coverImgRef.current = null;
@@ -363,16 +364,19 @@ export function LyricsStudio({
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       coverImgRef.current = img;
+      const inner = 160;
+      const pad = 48;
+      const total = inner + pad * 2; // 256x256
       const off = document.createElement('canvas');
-      off.width = 256;
-      off.height = 256;
+      off.width = total;
+      off.height = total;
       const octx = off.getContext('2d');
       if (octx) {
         const side = Math.min(img.width, img.height);
         const sx = (img.width - side) / 2;
         const sy = (img.height - side) / 2;
-        octx.filter = 'blur(22px) saturate(1.65)';
-        octx.drawImage(img, sx, sy, side, side, -16, -16, 288, 288);
+        octx.filter = 'blur(18px) saturate(1.65)';
+        octx.drawImage(img, sx, sy, side, side, pad, pad, inner, inner);
         orbitTexRef.current = off;
       }
     };
@@ -640,6 +644,7 @@ export function LyricsStudio({
 
             const orbitTex = orbitTexRef.current;
             if (orbitTex) {
+              const padRatio = 256 / 160;
               const drawOrbit = (
                 boxL: number,
                 boxT: number,
@@ -654,6 +659,8 @@ export function LyricsStudio({
               ) => {
                 const bw = boxW * w;
                 const bh = boxH * h;
+                const effBw = bw * padRatio;
+                const effBh = bh * padRatio;
                 const cx = boxL * w + bw * 0.5 + tx * bw;
                 const cy = boxT * h + bh * 0.5 + ty * bh;
                 ctx.save();
@@ -662,7 +669,7 @@ export function LyricsStudio({
                 ctx.translate(cx, cy);
                 ctx.rotate((rotDeg * Math.PI) / 180);
                 ctx.scale(sc * 1.15, sc * 1.15);
-                ctx.drawImage(orbitTex, -bw * 0.5, -bh * 0.5, bw, bh);
+                ctx.drawImage(orbitTex, -effBw * 0.5, -effBh * 0.5, effBw, effBh);
                 ctx.restore();
               };
 
@@ -691,15 +698,16 @@ export function LyricsStudio({
 
           // 2. Left Column: Cover Art + Title + Artist (exact TesifyV2!)
           if (cfg.showCover && w >= h) {
+            const maxCoverH = Math.max(72 * scaleFactor, h - 285 * scaleFactor);
             const cardPx = Math.max(
-              80,
-              Math.min(leftColW, 390 * (cfg.coverScale / 100) * scaleFactor),
+              72 * scaleFactor,
+              Math.min(leftColW, maxCoverH, 390 * (cfg.coverScale / 100) * scaleFactor),
             );
-            const titlePx = Math.max(12, 28 * scaleFactor);
-            const artistPx = Math.max(9, 17 * scaleFactor);
+            const titlePx = Math.max(10, 28 * scaleFactor);
+            const artistPx = Math.max(8, 17 * scaleFactor);
             const totalLeftH = cardPx + 26 * scaleFactor + titlePx * 1.5 + 8 * scaleFactor + artistPx * 1.5;
             const cardX = leftColX + (leftColW - cardPx) * 0.5;
-            const cardY = Math.max(24 * scaleFactor, (h - totalLeftH) * 0.5);
+            const cardY = Math.max(40 * scaleFactor, (h - totalLeftH) * 0.5);
 
             ctx.save();
             ctx.shadowColor = 'rgba(0,0,0,0.22)';
@@ -764,14 +772,17 @@ export function LyricsStudio({
 
             const originRatioX =
               resolvedAlign === 'center' ? 0.5 : resolvedAlign === 'right' ? 1 : 0;
-            const ascent = pxSize * 0.85;
+            const lineHeight = pxSize * 1.4;
+            ctx.font = fontStr;
+            ctx.textBaseline = 'alphabetic';
+            const metrics = ctx.measureText('Нg');
+            const fAsc = metrics.fontBoundingBoxAscent || pxSize * 1.066;
+            const fDesc = metrics.fontBoundingBoxDescent || pxSize * 0.3;
+            const ascent = (lineHeight - (fAsc + fDesc)) * 0.5 + fAsc;
             const baseOffset = -(rows[0].offsetTop - anchorY);
 
             const startI = Math.max(0, active - 6);
             const endI = Math.min(rows.length, Math.max(8, active + 10));
-
-            ctx.font = fontStr;
-            ctx.textBaseline = 'alphabetic';
 
             for (let i = startI; i < endI; i++) {
               const row = rows[i];
