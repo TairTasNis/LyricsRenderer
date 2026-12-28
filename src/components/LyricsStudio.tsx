@@ -846,9 +846,12 @@ export function LyricsStudio({
                 for (const lt of row.letters) {
                   const wordSpan = Math.max(0.001, lt.wordEndS - lt.wordStartS);
                   const wProg = Math.max(0, Math.min(1, (timeS - lt.wordStartS) / wordSpan));
-                  const isSinging = isActive && timeS >= lt.wordStartS && timeS < lt.wordEndS;
+                  const isWordSinging = isActive && timeS >= lt.wordStartS && timeS < lt.wordEndS;
 
                   let letterAlpha = 1;
+                  let liftY = 0;
+                  let addGlow = false;
+
                   if (mode === 'line' || isPast) {
                     letterAlpha = 1;
                   } else if (!isActive) {
@@ -860,20 +863,30 @@ export function LyricsStudio({
                     } else {
                       letterAlpha = 0.29;
                     }
+                    if (isWordSinging) {
+                      liftY = -2.0 * scaleFactor * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3));
+                      addGlow = letterAlpha > 0.45;
+                    }
                   } else {
+                    // "letter": illuminate & smoothly lift ONLY the individual letter being sung!
                     const count = lt.wordLetterCount;
                     const litPos = timeS < lt.wordStartS ? 0 : wProg * count + 0.35;
                     const tLit = Math.max(0, Math.min(1, litPos - lt.letterIdx));
                     const smooth = tLit * tLit * (3 - 2 * tLit);
                     letterAlpha = 0.29 + 0.71 * smooth;
+
+                    const slot = wordSpan / count;
+                    const lStart = lt.wordStartS + lt.letterIdx * slot;
+                    const waveDur = Math.max(0.22, slot * 1.45);
+                    const u = (timeS - lStart) / waveDur;
+                    if (u > 0 && u < 1) {
+                      const arch = Math.max(0, Math.sin(Math.PI * Math.pow(u, 0.72)));
+                      liftY = -3.2 * scaleFactor * arch;
+                      addGlow = letterAlpha > 0.45;
+                    }
                   }
 
-                  const liftY =
-                    isSinging && mode !== 'line'
-                      ? -1.8 * scaleFactor * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3))
-                      : 0;
-
-                  if (isSinging && mode !== 'line' && letterAlpha > 0.45) {
+                  if (addGlow) {
                     ctx.shadowColor = 'rgba(255,255,255,0.34)';
                     ctx.shadowBlur = 16 * scaleFactor;
                   } else {

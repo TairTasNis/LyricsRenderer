@@ -1612,16 +1612,28 @@ fn render_frame_rgb(
             let Some(g) = glyphs.get(&lt.ch) else { continue };
             let word_span = (lt.word_end_s - lt.word_start_s).max(0.001);
             let w_prog = ((time_s - lt.word_start_s) / word_span).clamp(0.0, 1.0);
-            let is_singing = time_s >= lt.word_start_s && time_s < lt.word_end_s;
+            let is_word_singing = time_s >= lt.word_start_s && time_s < lt.word_end_s;
 
-            let letter_alpha: f32 = if mode == "word" {
-                if time_s >= lt.word_start_s {
-                    let wp = CubicBezier::EASE_OUT.eval(((time_s - lt.word_start_s) / 0.14).clamp(0.0, 1.0)) as f32;
+            let (letter_alpha, lift_y, add_glow): (f32, f32, bool) = if mode == "word" {
+                let alpha = if time_s >= lt.word_start_s {
+                    let wp = CubicBezier::EASE_OUT
+                        .eval(((time_s - lt.word_start_s) / 0.14).clamp(0.0, 1.0))
+                        as f32;
                     0.29 + 0.71 * wp
                 } else {
                     0.29
-                }
+                };
+                let lift = if is_word_singing {
+                    let lp = CubicBezier::EASE_OUT
+                        .eval(((time_s - lt.word_start_s) / 0.30).clamp(0.0, 1.0))
+                        as f32;
+                    -2.0 * scale_factor * lp
+                } else {
+                    0.0
+                };
+                (alpha, lift, is_word_singing && alpha > 0.45)
             } else {
+                // "letter": illuminate & smoothly lift ONLY the individual letter being sung!
                 let count = lt.word_letter_count as f64;
                 let lit_pos = if time_s < lt.word_start_s {
                     0.0
@@ -1630,20 +1642,25 @@ fn render_frame_rgb(
                 };
                 let t_lit = (lit_pos - lt.letter_idx as f64).clamp(0.0, 1.0) as f32;
                 let smooth = t_lit * t_lit * (3.0 - 2.0 * t_lit);
-                0.29 + 0.71 * smooth
-            };
+                let alpha = 0.29 + 0.71 * smooth;
 
-            let lift_y = if is_singing {
-                let lp = CubicBezier::EASE_OUT.eval(((time_s - lt.word_start_s) / 0.30).clamp(0.0, 1.0)) as f32;
-                -1.8 * scale_factor * lp
-            } else {
-                0.0
+                let slot = word_span / count;
+                let l_start = lt.word_start_s + (lt.letter_idx as f64) * slot;
+                let wave_dur = (slot * 1.45).max(0.22);
+                let u = (time_s - l_start) / wave_dur;
+                let (lift, letter_singing) = if u > 0.0 && u < 1.0 {
+                    // Fast rise, smooth settle per letter (creates a fluid per-letter wave!)
+                    let arch = (std::f64::consts::PI * u.powf(0.72)).sin().max(0.0) as f32;
+                    (-3.2 * scale_factor * arch, true)
+                } else {
+                    (0.0, false)
+                };
+                (alpha, lift, letter_singing && alpha > 0.45)
             };
 
             let la256 = (letter_alpha * 256.0).round() as u32;
             let gx0 = row.pad + (lt.x.round() as i32 - row.bbox_x) + g.min_x;
             let gy0 = row.pad + (lt.y + ascent + lift_y).round() as i32 + g.min_y;
-            let add_glow = is_singing && letter_alpha > 0.45;
             if add_glow {
                 has_singing = true;
             }
