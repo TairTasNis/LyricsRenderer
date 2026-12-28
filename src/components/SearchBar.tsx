@@ -1,7 +1,8 @@
-import { useRef, useState, type ClipboardEvent, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Link2, Loader2, Search, SlidersHorizontal, X } from 'lucide-react';
 import type { ResolvedTrackLink } from '../types';
+import { SmoothWidth } from './SmoothWidth';
 
 export interface SearchParams {
   q: string;
@@ -14,6 +15,7 @@ export interface SearchParams {
 interface SearchBarProps {
   loading: boolean;
   onSearch: (params: SearchParams) => void;
+  onInputPresenceChange?: (hasText: boolean) => void;
 }
 
 function detectLinkProvider(raw: string): 'spotify' | 'youtube_music' | 'youtube' | null {
@@ -54,7 +56,7 @@ function providerLabel(provider: string): string {
   return 'YouTube';
 }
 
-export function SearchBar({ loading, onSearch }: SearchBarProps) {
+export function SearchBar({ loading, onSearch, onInputPresenceChange }: SearchBarProps) {
   const [query, setQuery] = useState('');
   const [artist, setArtist] = useState('');
   const [duration, setDuration] = useState('');
@@ -67,6 +69,12 @@ export function SearchBar({ loading, onSearch }: SearchBarProps) {
 
   const resolving = resolvingProvider !== null;
   const hasInput = Boolean(query.trim() || artist.trim());
+  const hasAnyField = Boolean(query || artist || duration);
+  const isBusy = loading || resolving;
+
+  useEffect(() => {
+    onInputPresenceChange?.(hasInput);
+  }, [hasInput, onInputPresenceChange]);
 
   const resolveAndFill = async (rawUrl: string) => {
     const prov = detectLinkProvider(rawUrl);
@@ -172,17 +180,18 @@ export function SearchBar({ loading, onSearch }: SearchBarProps) {
           aria-label="Поиск текста песни или ссылка Spotify / YouTube"
           autoFocus
         />
-        {(query || artist || duration) && (
+        <span className={`reveal-slot ${hasAnyField ? 'open' : ''}`}>
           <button
             type="button"
             className="icon-btn"
             onClick={handleClear}
             title="Очистить"
             aria-label="Очистить"
+            tabIndex={hasAnyField ? 0 : -1}
           >
             <X size={16} />
           </button>
-        )}
+        </span>
         <button
           type="button"
           className={`icon-btn ${showExtras || artist || duration ? 'active' : ''}`}
@@ -193,40 +202,53 @@ export function SearchBar({ loading, onSearch }: SearchBarProps) {
         >
           <SlidersHorizontal size={16} />
         </button>
-        <button type="submit" className="submit-btn" disabled={!hasInput || loading || resolving}>
-          {loading || resolving ? <Loader2 size={16} className="spinner" /> : 'Найти'}
+        <button
+          type="submit"
+          className={`submit-btn ${isBusy ? 'is-loading' : ''}`}
+          disabled={!hasInput || isBusy}
+          aria-label={isBusy ? 'Поиск...' : 'Найти'}
+        >
+          <span className="submit-btn-label">Найти</span>
+          <span className="submit-btn-spinner" aria-hidden={!isBusy}>
+            <Loader2 size={16} className="spinner" />
+          </span>
         </button>
       </div>
 
-      {resolving && (
-        <div className="link-pill">
-          <Loader2 size={13} className="spinner" />
-          <span>Распознаём ссылку {providerLabel(resolvingProvider)}...</span>
+      <div
+        className={`link-pill-collapse ${resolving || linkError || resolvedLink ? 'open' : ''}`}
+        aria-hidden={!(resolving || linkError || resolvedLink)}
+      >
+        <div className="link-pill-collapse-inner">
+          {resolving ? (
+            <div className="link-pill">
+              <SmoothWidth>
+                <Loader2 size={13} className="spinner" />
+                <span>Распознаём ссылку {providerLabel(resolvingProvider)}...</span>
+              </SmoothWidth>
+            </div>
+          ) : linkError ? (
+            <div className="link-pill error">
+              <Link2 size={13} />
+              <span>{linkError}</span>
+            </div>
+          ) : resolvedLink ? (
+            <div className="link-pill">
+              {resolvedLink.coverUrl && (
+                <img src={resolvedLink.coverUrl} alt="" className="link-pill-thumb" />
+              )}
+              <span className={`link-pill-provider ${resolvedLink.provider}`}>
+                {providerLabel(resolvedLink.provider)}
+              </span>
+              <span className="link-pill-text">
+                {resolvedLink.title}
+                {resolvedLink.artist ? ` — ${resolvedLink.artist}` : ''}
+                {resolvedLink.durationSec ? ` · ${formatDurationSec(resolvedLink.durationSec)}` : ''}
+              </span>
+            </div>
+          ) : null}
         </div>
-      )}
-
-      {!resolving && linkError && (
-        <div className="link-pill error">
-          <Link2 size={13} />
-          <span>{linkError}</span>
-        </div>
-      )}
-
-      {!resolving && resolvedLink && (
-        <div className="link-pill">
-          {resolvedLink.coverUrl && (
-            <img src={resolvedLink.coverUrl} alt="" className="link-pill-thumb" />
-          )}
-          <span className={`link-pill-provider ${resolvedLink.provider}`}>
-            {providerLabel(resolvedLink.provider)}
-          </span>
-          <span className="link-pill-text">
-            {resolvedLink.title}
-            {resolvedLink.artist ? ` — ${resolvedLink.artist}` : ''}
-            {resolvedLink.durationSec ? ` · ${formatDurationSec(resolvedLink.durationSec)}` : ''}
-          </span>
-        </div>
-      )}
+      </div>
 
       <div className={`extra-fields-collapse ${showExtras ? 'open' : ''}`} aria-hidden={!showExtras}>
         <div className="extra-fields-inner">

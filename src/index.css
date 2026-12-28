@@ -43,6 +43,49 @@ body,
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+.controls-body::-webkit-scrollbar,
+.audio-modal-results::-webkit-scrollbar,
+.lyrics-body::-webkit-scrollbar,
+.raw-pre::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.controls-body,
+.audio-modal-results,
+.lyrics-body,
+.raw-pre {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+/* Smooth animated-width inline wrapper */
+.smooth-width {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: inherit;
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.smooth-width.animated {
+  transition: width 0.26s var(--ease-drawer);
+}
+
+.smooth-width-inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: inherit;
+  white-space: nowrap;
 }
 
 button,
@@ -52,25 +95,14 @@ select {
   color: inherit;
 }
 
-/* Main search layout */
+/* Main search layout — GPU transform glides cleanly between centered and top */
 .page {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 24px 16px 64px;
-  transition: padding-top 0.35s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.page.centered {
-  justify-content: center;
-  padding-top: 24px;
-  padding-bottom: 48px;
-}
-
-.page.with-results {
   justify-content: flex-start;
-  padding-top: 28px;
+  padding: 28px 16px 64px;
 }
 
 .container {
@@ -79,6 +111,40 @@ select {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  transform: translate3d(0, 0, 0);
+  transition: transform 0.38s var(--ease-drawer);
+  will-change: transform;
+}
+
+.page.centered .container {
+  transform: translate3d(0, calc(50dvh - 88px), 0);
+}
+
+.results-stage {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translate3d(0, 12px, 0);
+  pointer-events: none;
+  transition:
+    grid-template-rows 0.32s var(--ease-drawer),
+    opacity 0.22s var(--ease-out),
+    transform 0.32s var(--ease-drawer);
+}
+
+.results-stage.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  pointer-events: auto;
+}
+
+.results-stage-inner {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 2px 0;
 }
 
 /* Search bar */
@@ -153,9 +219,42 @@ select {
   color: var(--accent);
 }
 
+/* Smoothly revealing/collapsing clear button slot (no abrupt input jump) */
+.reveal-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0;
+  margin-left: -8px;
+  opacity: 0;
+  transform: scale(0.76);
+  overflow: hidden;
+  pointer-events: none;
+  flex-shrink: 0;
+  transition:
+    width 0.22s var(--ease-out),
+    margin-left 0.22s var(--ease-out),
+    opacity 0.18s var(--ease-out),
+    transform 0.22s var(--ease-out);
+}
+
+.reveal-slot.open {
+  width: 36px;
+  margin-left: 0;
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.reveal-slot.compact.open {
+  width: 30px;
+}
+
 .submit-btn {
+  position: relative;
   height: 38px;
-  padding: 0 18px;
+  width: 78px;
+  padding: 0;
   border-radius: 9999px;
   border: none;
   background: var(--ink);
@@ -166,9 +265,48 @@ select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
   flex-shrink: 0;
-  transition: opacity 0.15s ease, transform 0.12s ease;
+  overflow: hidden;
+  transition:
+    width 0.26s var(--ease-drawer),
+    opacity 0.15s ease,
+    transform 0.12s var(--ease-out);
+}
+
+.submit-btn.is-loading {
+  width: 38px;
+}
+
+.submit-btn-label,
+.submit-btn-spinner {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.18s var(--ease-out), transform 0.22s var(--ease-out);
+}
+
+.submit-btn-label {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.submit-btn.is-loading .submit-btn-label {
+  opacity: 0;
+  transform: scale(0.84);
+  pointer-events: none;
+}
+
+.submit-btn-spinner {
+  opacity: 0;
+  transform: scale(0.75);
+  pointer-events: none;
+}
+
+.submit-btn.is-loading .submit-btn-spinner {
+  opacity: 1;
+  transform: scale(1);
 }
 
 .submit-btn:hover:not(:disabled) {
@@ -176,7 +314,7 @@ select {
 }
 
 .submit-btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 .submit-btn:disabled {
@@ -208,7 +346,35 @@ select {
   transform: scale(0.98);
 }
 
-/* Recognized Spotify / YouTube link status pill */
+/* Recognized Spotify / YouTube link status pill — smooth vertical reveal */
+.link-pill-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translate3d(0, -6px, 0);
+  margin-top: -10px;
+  pointer-events: none;
+  transition:
+    grid-template-rows 0.24s var(--ease-out),
+    opacity 0.2s var(--ease-out),
+    transform 0.24s var(--ease-out),
+    margin-top 0.24s var(--ease-out);
+}
+
+.link-pill-collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  margin-top: 0;
+  pointer-events: auto;
+}
+
+.link-pill-collapse-inner {
+  overflow: hidden;
+  display: flex;
+  padding: 2px 0;
+}
+
 .link-pill {
   display: inline-flex;
   align-items: center;
@@ -223,7 +389,7 @@ select {
   font-size: 12.5px;
   color: var(--ink-secondary);
   box-shadow: var(--shadow-bar);
-  animation: fadeSlide 0.18s ease-out;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
 }
 
 .link-pill.error {
@@ -388,6 +554,7 @@ select {
   font-size: 12px;
   font-weight: 500;
   line-height: 1.2;
+  transition: background 0.22s ease, color 0.22s ease;
 }
 
 .badge-dot {
@@ -1000,10 +1167,64 @@ select {
   gap: 7px;
 }
 
+.render-progress-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-top: -12px;
+  transition:
+    grid-template-rows 0.26s var(--ease-drawer),
+    opacity 0.2s var(--ease-out),
+    margin-top 0.26s var(--ease-drawer);
+}
+
+.render-progress-collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  margin-top: 0;
+}
+
+.render-progress-inner {
+  overflow: hidden;
+}
+
 .render-progress {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding-top: 2px;
+}
+
+.render-action-btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease,
+    color 0.2s ease,
+    opacity 0.15s ease,
+    transform 0.12s var(--ease-out);
+}
+
+.render-action-btn.cancel {
+  border-color: rgba(220, 38, 38, 0.25);
+  background: rgba(220, 38, 38, 0.08);
+  color: #b91c1c;
+}
+
+.render-action-btn:active {
+  transform: scale(0.97);
 }
 
 .progress-track {
@@ -1144,8 +1365,15 @@ select {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .container,
+  .results-stage,
   .extra-fields-collapse,
+  .link-pill-collapse,
   .sources-collapse,
+  .render-progress-collapse,
+  .reveal-slot,
+  .submit-btn,
+  .smooth-width,
   .segmented-indicator,
   .sources-chevron {
     transition-duration: 0.01ms !important;

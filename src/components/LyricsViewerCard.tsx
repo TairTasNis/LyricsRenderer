@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Check, Copy, Sparkles } from 'lucide-react';
 import type { ProviderResult } from '../types';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
+import { SmoothWidth } from './SmoothWidth';
 import { syncLabel } from './SourcesAccordion';
 
 interface LyricsViewerCardProps {
@@ -96,8 +97,10 @@ export function LyricsViewerCard({
           />
 
           <button type="button" className="pill-btn" onClick={handleCopy}>
-            {copied ? <Check size={14} /> : <Copy size={14} />}
-            {copied ? 'Скопировано' : 'Копировать'}
+            <SmoothWidth>
+              {copied ? <Check size={14} /> : <Copy size={14} />}
+              <span>{copied ? 'Скопировано' : 'Копировать'}</span>
+            </SmoothWidth>
           </button>
         </div>
       </div>

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { SearchBar, type SearchParams } from './components/SearchBar';
 import { SourcesAccordion } from './components/SourcesAccordion';
@@ -7,6 +7,7 @@ import { LyricsStudio } from './components/LyricsStudio';
 import type { SearchLyricsResponse } from './types';
 
 export default function App() {
+  const [hasTyped, setHasTyped] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<SearchLyricsResponse | null>(null);
@@ -18,7 +19,18 @@ export default function App() {
     coverUrl: string | null;
   }>({ videoId: null, coverUrl: null });
 
-  const hasState = Boolean(loading || error || data);
+  const handleInputPresenceChange = useCallback((hasText: boolean) => {
+    setHasTyped(hasText);
+    if (!hasText) {
+      setSourcesOpen(false);
+      setError(null);
+      setData(null);
+      setSelectedSourceId(null);
+    }
+  }, []);
+
+  const isElevated = hasTyped || loading;
+  const hasResultsStage = Boolean(loading || error || data);
 
   const handleSearch = async (params: SearchParams) => {
     setLoading(true);
@@ -68,46 +80,54 @@ export default function App() {
   }
 
   return (
-    <main className={`page ${hasState ? 'with-results' : 'centered'}`}>
+    <main className={`page ${isElevated ? 'with-results' : 'centered'}`}>
       <div className="container">
-        <SearchBar loading={loading} onSearch={handleSearch} />
+        <SearchBar
+          loading={loading}
+          onSearch={handleSearch}
+          onInputPresenceChange={handleInputPresenceChange}
+        />
 
-        {loading && (
-          <div className="status-box">Поиск текста по источникам...</div>
-        )}
-
-        {!loading && error && (
-          <div className="status-box">{error}</div>
-        )}
-
-        {!loading && data && (
-          <>
-            <SourcesAccordion
-              sources={data.sources}
-              selectedSourceId={activeSource?.id ?? null}
-              expanded={sourcesOpen}
-              onToggle={() => setSourcesOpen((v) => !v)}
-              onSelectSource={(id) => setSelectedSourceId(id)}
-              foundCount={data.foundCount}
-              wordSyncedCount={data.wordSyncedCount}
-              lineSyncedCount={data.lineSyncedCount}
-            />
-
-            {activeSource ? (
-              <LyricsViewerCard
-                source={activeSource}
-                resolvedTitle={data.resolved.title}
-                resolvedArtist={data.resolved.artist}
-                resolvedDurationSec={data.resolved.durationSec}
-                onGenerate={() => setStudioOpen(true)}
-              />
-            ) : (
-              <div className="status-box">
-                Текст не найден ни в одном источнике. Попробуйте указать автора или длительность.
-              </div>
+        <div className={`results-stage ${hasResultsStage ? 'open' : ''}`} aria-hidden={!hasResultsStage}>
+          <div className="results-stage-inner">
+            {loading && (
+              <div className="status-box">Поиск текста по источникам...</div>
             )}
-          </>
-        )}
+
+            {!loading && error && (
+              <div className="status-box">{error}</div>
+            )}
+
+            {!loading && data && (
+              <>
+                <SourcesAccordion
+                  sources={data.sources}
+                  selectedSourceId={activeSource?.id ?? null}
+                  expanded={sourcesOpen}
+                  onToggle={() => setSourcesOpen((v) => !v)}
+                  onSelectSource={(id) => setSelectedSourceId(id)}
+                  foundCount={data.foundCount}
+                  wordSyncedCount={data.wordSyncedCount}
+                  lineSyncedCount={data.lineSyncedCount}
+                />
+
+                {activeSource ? (
+                  <LyricsViewerCard
+                    source={activeSource}
+                    resolvedTitle={data.resolved.title}
+                    resolvedArtist={data.resolved.artist}
+                    resolvedDurationSec={data.resolved.durationSec}
+                    onGenerate={() => setStudioOpen(true)}
+                  />
+                ) : (
+                  <div className="status-box">
+                    Текст не найден ни в одном источнике. Попробуйте указать автора или длительность.
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
       </div>
     </main>
   );

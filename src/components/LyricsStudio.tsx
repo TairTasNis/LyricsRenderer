@@ -34,6 +34,7 @@ import {
 } from '../types';
 import { buildTranscription } from '../utils/translit';
 import { SegmentedControl } from './SegmentedControl';
+import { SmoothWidth } from './SmoothWidth';
 
 interface LyricsStudioProps {
   source: ProviderResult;
@@ -1816,15 +1817,24 @@ export function LyricsStudio({
         </div>
 
         <div className="studio-audio-status">
-          {audioLoading ? (
-            <span className="badge plain" onClick={openAudioPicker}>
-              <Loader2 size={12} className="spinner" />
-              Загрузка YT Music...
-            </span>
-          ) : audioInfo ? (
-            <span className="badge word" onClick={openAudioPicker}>
-              <Music2 size={12} />
-              YT Music · {formatClock(audioInfo.durationSec)}
+          {audioLoading || audioInfo ? (
+            <span
+              className={`badge ${audioLoading ? 'plain' : 'word'}`}
+              onClick={openAudioPicker}
+            >
+              <SmoothWidth>
+                {audioLoading ? (
+                  <>
+                    <Loader2 size={12} className="spinner" />
+                    <span>Загрузка YT Music...</span>
+                  </>
+                ) : (
+                  <>
+                    <Music2 size={12} />
+                    <span>YT Music · {formatClock(audioInfo!.durationSec)}</span>
+                  </>
+                )}
+              </SmoothWidth>
             </span>
           ) : (
             <button type="button" className="pill-btn" onClick={openAudioPicker}>
@@ -1952,61 +1962,73 @@ export function LyricsStudio({
                 />
               </div>
 
-              {rendering ? (
-                <button type="button" className="cancel-btn" onClick={handleCancelRender}>
-                  <Square size={13} />
-                  Отмена
-                </button>
-              ) : (
-                <button type="button" className="render-btn" onClick={handleRender}>
-                  <Film size={15} />
-                  {config.transparentBackground ? 'Рендер Alpha' : 'Рендерить (Rust)'}
-                </button>
-              )}
+              <button
+                type="button"
+                className={`render-action-btn ${rendering ? 'cancel' : ''}`}
+                onClick={rendering ? handleCancelRender : handleRender}
+              >
+                <SmoothWidth>
+                  {rendering ? (
+                    <>
+                      <Square size={13} />
+                      <span>Отмена</span>
+                    </>
+                  ) : (
+                    <>
+                      <Film size={15} />
+                      <span>{config.transparentBackground ? 'Рендер Alpha' : 'Рендерить (Rust)'}</span>
+                    </>
+                  )}
+                </SmoothWidth>
+              </button>
             </div>
 
-            {renderProgress && (
-              <div className="render-progress">
-                <div className="progress-track">
-                  <div
-                    className="progress-fill"
-                    style={{ width: `${Math.min(100, renderProgress.percent)}%` }}
-                  />
-                </div>
-                <div className="progress-meta">
-                  <span>
-                    {renderProgress.status === 'done'
-                      ? 'Готово'
-                      : renderProgress.message ||
-                        `Кадр ${renderProgress.frame} / ${renderProgress.totalFrames}`}
-                  </span>
-                  <span>
-                    {renderProgress.percent.toFixed(0)}% · {renderProgress.fps.toFixed(1)} fps
-                  </span>
-                </div>
+            <div className={`render-progress-collapse ${renderProgress ? 'open' : ''}`} aria-hidden={!renderProgress}>
+              <div className="render-progress-inner">
+                {renderProgress && (
+                  <div className="render-progress">
+                    <div className="progress-track">
+                      <div
+                        className="progress-fill"
+                        style={{ width: `${Math.min(100, renderProgress.percent)}%` }}
+                      />
+                    </div>
+                    <div className="progress-meta">
+                      <span>
+                        {renderProgress.status === 'done'
+                          ? 'Готово'
+                          : renderProgress.message ||
+                            `Кадр ${renderProgress.frame} / ${renderProgress.totalFrames}`}
+                      </span>
+                      <span>
+                        {renderProgress.percent.toFixed(0)}% · {renderProgress.fps.toFixed(1)} fps
+                      </span>
+                    </div>
 
-                {renderProgress.status === 'done' && (
-                  <div className="done-actions">
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={() => openPath(renderProgress.outputPath)}
-                    >
-                      <Play size={13} />
-                      Открыть видео
-                    </button>
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={() => revealItemInDir(renderProgress.outputPath)}
-                    >
-                      <FolderOpen size={13} />
-                      Показать в папке
-                    </button>
+                    {renderProgress.status === 'done' && (
+                      <div className="done-actions">
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() => openPath(renderProgress.outputPath)}
+                        >
+                          <Play size={13} />
+                          Открыть видео
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() => revealItemInDir(renderProgress.outputPath)}
+                        >
+                          <FolderOpen size={13} />
+                          Показать в папке
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
-            )}
+            </div>
 
             {renderError && <div className="studio-note error">{renderError}</div>}
           </div>
@@ -2303,19 +2325,28 @@ export function LyricsStudio({
                   placeholder="Поиск или ссылка Spotify / YouTube..."
                   autoFocus
                 />
-                {pickerQuery && (
+                <span className={`reveal-slot compact ${pickerQuery ? 'open' : ''}`}>
                   <button
                     type="button"
                     className="icon-btn"
                     onClick={() => setPickerQuery('')}
                     aria-label="Очистить"
+                    tabIndex={pickerQuery ? 0 : -1}
                   >
                     <X size={14} />
                   </button>
-                )}
+                </span>
               </div>
-              <button type="submit" className="submit-btn" disabled={!pickerQuery.trim() || pickerLoading}>
-                {pickerLoading ? <Loader2 size={14} className="spinner" /> : 'Найти'}
+              <button
+                type="submit"
+                className={`submit-btn ${pickerLoading ? 'is-loading' : ''}`}
+                disabled={!pickerQuery.trim() || pickerLoading}
+                aria-label={pickerLoading ? 'Поиск...' : 'Найти'}
+              >
+                <span className="submit-btn-label">Найти</span>
+                <span className="submit-btn-spinner" aria-hidden={!pickerLoading}>
+                  <Loader2 size={15} className="spinner" />
+                </span>
               </button>
             </form>
 
