@@ -92,6 +92,22 @@ export interface CustomFontInfo {
   fontUrl: string;
 }
 
+export interface MediaSessionState {
+  active: boolean;
+  sourceAppId: string;
+  isSpotify: boolean;
+  title: string;
+  artist: string;
+  album: string;
+  isPlaying: boolean;
+  positionMs: number;
+  rawPositionMs: number;
+  durationMs: number;
+  sampledAtUnixMs: number;
+  canSeek: boolean;
+  thumbnailDataUrl: string | null;
+}
+
 export interface LocalMediaInfo {
   filePath: string;
   url: string;

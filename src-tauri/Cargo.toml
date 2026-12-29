@@ -31,3 +31,12 @@ ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 rayon = "1"
 dirs = "6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Media_Control",
+  "Storage_Streams",
+  "Win32_System_Com",
+] }

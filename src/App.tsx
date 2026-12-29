@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
-import { FileText, History, Music2, Upload, X } from 'lucide-react';
+import { FileText, History, Music2, Radio, Upload, X } from 'lucide-react';
 import { SearchBar, type SearchParams } from './components/SearchBar';
 import { SourcesAccordion } from './components/SourcesAccordion';
 import { LyricsViewerCard } from './components/LyricsViewerCard';
@@ -403,6 +403,16 @@ export default function App() {
                 aria-expanded={historyOpen}
               >
                 <History size={15} />
+              </button>
+
+              <button
+                type="button"
+                className="home-circle-btn"
+                onClick={() => invoke('open_live_lyrics_window').catch(() => {})}
+                title="Live-текст в отдельном окне (Spotify / OBS)"
+                aria-label="Live-текст (Spotify / OBS)"
+              >
+                <Radio size={15} />
               </button>
             </div>
 

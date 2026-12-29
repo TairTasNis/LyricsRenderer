@@ -4,6 +4,7 @@ pub mod link_resolver;
 pub mod lyrics;
 pub mod media_io;
 pub mod renderer;
+pub mod smtc;
 pub mod storage;
 pub mod translate;
 pub mod translit;
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use fonts::{
     delete_custom_font as delete_custom_font_impl,
@@ -31,6 +32,10 @@ use media_io::{
     load_local_cover as load_local_cover_impl, LocalMediaInfo,
 };
 use renderer::{render_video_blocking, AnimationConfig};
+use smtc::{
+    get_media_session_state, seek_media_session, skip_media_next, skip_media_prev,
+    toggle_media_play_pause, MediaSessionState,
+};
 use storage::{
     delete_history_entry as delete_history_entry_impl, delete_preset as delete_preset_impl,
     list_history as list_history_impl, list_presets as list_presets_impl,
@@ -336,6 +341,57 @@ async fn delete_history_entry(id: String) -> Result<Vec<TrackHistoryEntry>, Stri
     delete_history_entry_impl(&id).await
 }
 
+#[tauri::command]
+async fn smtc_get_state() -> Result<MediaSessionState, String> {
+    get_media_session_state().await
+}
+
+#[tauri::command]
+async fn smtc_seek(position_ms: i64) -> Result<bool, String> {
+    seek_media_session(position_ms).await
+}
+
+#[tauri::command]
+async fn smtc_toggle_play_pause() -> Result<bool, String> {
+    toggle_media_play_pause().await
+}
+
+#[tauri::command]
+async fn smtc_next() -> Result<bool, String> {
+    skip_media_next().await
+}
+
+#[tauri::command]
+async fn smtc_prev() -> Result<bool, String> {
+    skip_media_prev().await
+}
+
+#[tauri::command]
+async fn open_live_lyrics_window(app: AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("live-lyrics") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    WebviewWindowBuilder::new(
+        &app,
+        "live-lyrics",
+        WebviewUrl::App("index.html?window=live".into()),
+    )
+    .title("Lyrics Live")
+    .inner_size(940.0, 580.0)
+    .min_inner_size(380.0, 280.0)
+    .resizable(true)
+    .decorations(true)
+    .center()
+    .build()
+    .map_err(|e| format!("Не удалось открыть Live-окно: {e}"))?;
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(all(windows, ilve_locked))]
@@ -377,6 +433,12 @@ pub fn run() {
             list_history,
             upsert_history_entry,
             delete_history_entry,
+            smtc_get_state,
+            smtc_seek,
+            smtc_toggle_play_pause,
+            smtc_next,
+            smtc_prev,
+            open_live_lyrics_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
