@@ -444,6 +444,9 @@ async fn search_ytm_innertube(query: &str) -> Vec<Candidate> {
 
     let Ok(resp) = YTM_CLIENT
         .post("https://music.youtube.com/youtubei/v1/search")
+        .timeout(Duration::from_secs(4))
+        .header("Origin", "https://music.youtube.com")
+        .header("Referer", "https://music.youtube.com/")
         .json(&payload)
         .send()
         .await
@@ -466,56 +469,51 @@ async fn search_ytdlp_fallback(query: &str) -> Vec<Candidate> {
     cmd.args([
         "--ignore-config",
         "--no-plugin-dirs",
-        "--dump-json",
         "--flat-playlist",
         "--no-playlist",
         "--skip-download",
         "--no-warnings",
         "--no-update",
         "--socket-timeout",
-        "10",
-        "--default-search",
-        "ytsearch6",
-        query,
+        "8",
+        "--print",
+        "%(id)s\t%(title)s\t%(channel,uploader)s\t%(duration)s",
+        &format!("ytsearch8:{query}"),
     ]);
 
-    let Ok(output) = run_cmd_output_timeout(cmd, 18).await else {
+    let Ok(output) = run_cmd_output_timeout(cmd, 12).await else {
         return Vec::new();
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut out = Vec::new();
     for line in stdout.lines() {
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
+        let mut parts = line.splitn(4, '\t');
+        let Some(id) = parts.next().map(str::trim).filter(|s| s.len() == 11) else {
             continue;
         };
-        let Some(id) = val.get("id").and_then(|v| v.as_str()) else {
+        if out.iter().any(|c: &Candidate| c.video_id == id) {
             continue;
+        }
+        let title = parts.next().unwrap_or("").trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let artist_raw = parts.next().unwrap_or("").trim();
+        let artist = if artist_raw.eq_ignore_ascii_case("NA") {
+            String::new()
+        } else {
+            artist_raw.to_string()
         };
-        let title = val
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let artist = val
-            .get("channel")
-            .or_else(|| val.get("uploader"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let dur = val.get("duration").and_then(|v| v.as_f64());
-        let thumb = val
-            .get("thumbnails")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.last())
-            .and_then(|t| t.get("url"))
-            .and_then(|u| u.as_str())
-            .map(|s| s.to_string());
+        let dur = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|&d| d > 0.0);
         out.push(Candidate {
             video_id: id.to_string(),
             title,
             artist,
             duration_sec: dur,
-            thumbnail_url: thumb,
+            thumbnail_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
             source_kind: "youtube".to_string(),
         });
     }
@@ -600,6 +598,9 @@ async fn search_youtube_innertube(query: &str) -> Vec<Candidate> {
 
     let Ok(resp) = YTM_CLIENT
         .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .timeout(Duration::from_secs(4))
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
         .json(&payload)
         .send()
         .await
@@ -622,21 +623,20 @@ pub async fn search_audio_candidates(query: &str, source: &str) -> Vec<AudioSear
     if q.is_empty() {
         return Vec::new();
     }
+    // Race fast Innertube (4s cap) in parallel with yt-dlp --flat-playlist --print (~3s):
+    // If Google rate-limits/throttles Innertube, yt-dlp results are ready immediately!
     let mut results = if source == "youtube" {
-        let mut yt = search_youtube_innertube(q).await;
-        if yt.is_empty() {
-            yt = search_ytdlp_fallback(q).await;
-        }
-        yt
+        let (yt, dlp) = tokio::join!(search_youtube_innertube(q), search_ytdlp_fallback(q));
+        if !yt.is_empty() { yt } else { dlp }
     } else {
-        let mut ytm = search_ytm_innertube(q).await;
-        if ytm.is_empty() {
-            ytm = search_youtube_innertube(q).await;
+        let (ytm, dlp) = tokio::join!(search_ytm_innertube(q), search_ytdlp_fallback(q));
+        if !ytm.is_empty() {
+            ytm
+        } else if !dlp.is_empty() {
+            dlp
+        } else {
+            search_youtube_innertube(q).await
         }
-        if ytm.is_empty() {
-            ytm = search_ytdlp_fallback(q).await;
-        }
-        ytm
     };
     results.truncate(10);
     results
@@ -1048,12 +1048,14 @@ pub async fn load_youtube_music_audio_with_hints(
         if let Some(cached) = cached_pick {
             cached
         } else {
-            let mut candidates = search_ytm_innertube(&query).await;
+            let dlp_query = format!("{query} audio");
+            let (ytm, dlp) = tokio::join!(
+                search_ytm_innertube(&query),
+                search_ytdlp_fallback(&dlp_query)
+            );
+            let mut candidates = if !ytm.is_empty() { ytm } else { dlp };
             if candidates.is_empty() {
                 candidates = search_youtube_innertube(&query).await;
-            }
-            if candidates.is_empty() {
-                candidates = search_ytdlp_fallback(&format!("{} audio", query)).await;
             }
             if candidates.is_empty() {
                 return Err("Не удалось найти трек в YouTube Music".to_string());
@@ -1201,6 +1203,20 @@ pub async fn load_youtube_music_audio_with_hints(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_search_audio_candidates() {
+        let t0 = Instant::now();
+        let res = search_audio_candidates("Michi Mochievee Kill V. Maim", "youtube_music").await;
+        println!(
+            "SEARCH CANDIDATES in {:?}: {} items -> {:?}",
+            t0.elapsed(),
+            res.len(),
+            res.iter().take(3).map(|c| (&c.video_id, &c.title, c.duration_sec)).collect::<Vec<_>>()
+        );
+        assert!(!res.is_empty(), "Expected search candidates for Michi Mochievee Kill V. Maim");
+    }
 
     #[tokio::test]
     #[ignore]
