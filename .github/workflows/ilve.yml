@@ -111,7 +111,7 @@ jobs:
           APK: ${{ steps.files.outputs.apk }}
         shell: pwsh
         run: |
-          $helper = if ($env:PRODUCT -eq 'tesify') { 'Backend/tools/yt-dlp.exe' } else { '-' }
+          $helper = if ($env:PRODUCT -eq 'tesify') { 'Backend/tools/yt-dlp.exe' } elseif (Test-Path 'src-tauri/tools/yt-dlp.exe') { 'src-tauri/tools/yt-dlp.exe' } else { '-' }
           node ../automation/.github/ilve-publish.mjs $env:PRODUCT $env:TAG $env:EXE $helper $env:APK
       - name: Remember the revision only after verified publication
         env:

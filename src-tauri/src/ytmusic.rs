@@ -18,35 +18,161 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn resolve_tool_bin(name: &str) -> PathBuf {
-    let exe_name = if cfg!(windows) {
+fn tool_exe_name(name: &str) -> String {
+    if cfg!(windows) {
         format!("{name}.exe")
     } else {
         name.to_string()
-    };
+    }
+}
+
+fn app_tools_dir() -> PathBuf {
+    let base = dirs::data_local_dir()
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("LyricsViewer").join("tools")
+}
+
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn find_existing_tool_bin(name: &str) -> Option<PathBuf> {
+    let exe_name = tool_exe_name(name);
+
+    // 1. Bundled alongside the executable (Tauri NSIS/MSI resources, Ilve Studio helper, portable dir)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let bundled = dir.join("tools").join(&exe_name);
-            if bundled.is_file() {
-                return bundled;
-            }
-            let sibling = dir.join(&exe_name);
-            if sibling.is_file() {
-                return sibling;
+            for candidate in [
+                dir.join("tools").join(&exe_name),
+                dir.join(&exe_name),
+                dir.join("resources").join("tools").join(&exe_name),
+                dir.join("resources").join(&exe_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
-    PathBuf::from(name)
+
+    // 2. App-managed tools directory (auto-downloaded fallback)
+    let managed = app_tools_dir().join(&exe_name);
+    if managed.is_file() {
+        return Some(managed);
+    }
+
+    // 3. Development / cargo test bundled tools directory
+    let dev_bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join(&exe_name);
+    if dev_bundled.is_file() {
+        return Some(dev_bundled);
+    }
+
+    // 4. System PATH
+    find_in_path(&exe_name)
 }
 
-fn new_bg_cmd(tool: &str) -> Command {
-    let mut cmd = Command::new(resolve_tool_bin(tool));
+pub fn resolve_tool_bin(name: &str) -> PathBuf {
+    find_existing_tool_bin(name).unwrap_or_else(|| PathBuf::from(name))
+}
+
+static YTDLP_BOOTSTRAP_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
+
+async fn download_ytdlp_fallback() -> Option<PathBuf> {
+    let _guard = YTDLP_BOOTSTRAP_LOCK.lock().await;
+    if let Some(existing) = find_existing_tool_bin("yt-dlp") {
+        return Some(existing);
+    }
+
+    let tools_dir = app_tools_dir();
+    if tokio::fs::create_dir_all(&tools_dir).await.is_err() {
+        return None;
+    }
+
+    let exe_name = tool_exe_name("yt-dlp");
+    let target = tools_dir.join(&exe_name);
+    let tmp = tools_dir.join(format!("{exe_name}.part"));
+
+    let url = if cfg!(target_os = "windows") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+    } else {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    };
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent("LyricsViewer/2.0")
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 1_000_000 {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    if !bytes.starts_with(b"MZ") {
+        return None;
+    }
+
+    if tokio::fs::write(&tmp, &bytes).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+
+    if tokio::fs::rename(&tmp, &target).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+
+    Some(target)
+}
+
+pub async fn ensure_ytdlp_bin() -> PathBuf {
+    if let Some(existing) = find_existing_tool_bin("yt-dlp") {
+        return existing;
+    }
+    if let Some(downloaded) = download_ytdlp_fallback().await {
+        return downloaded;
+    }
+    PathBuf::from("yt-dlp")
+}
+
+fn new_bg_cmd_from_path(bin: PathBuf) -> Command {
+    let mut cmd = Command::new(bin);
     cmd.stdin(Stdio::null());
     cmd.kill_on_drop(true);
     cmd.env("PYTHONUTF8", "1");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+fn new_bg_cmd(tool: &str) -> Command {
+    new_bg_cmd_from_path(resolve_tool_bin(tool))
+}
+
+pub async fn new_ytdlp_cmd() -> Command {
+    new_bg_cmd_from_path(ensure_ytdlp_bin().await)
 }
 
 async fn run_cmd_output_timeout(mut cmd: Command, timeout_sec: u64) -> Result<std::process::Output, String> {
@@ -465,7 +591,7 @@ async fn search_ytm_innertube(query: &str) -> Vec<Candidate> {
 }
 
 async fn search_ytdlp_fallback(query: &str) -> Vec<Candidate> {
-    let mut cmd = new_bg_cmd("yt-dlp");
+    let mut cmd = new_ytdlp_cmd().await;
     cmd.args([
         "--ignore-config",
         "--no-plugin-dirs",
@@ -780,7 +906,7 @@ async fn resolve_direct_m4a_via_ytdlp(video_id: &str, client: Option<&str>) -> O
     let ytdlp_cache = ytdlp_cache_dir();
     let _ = tokio::fs::create_dir_all(&ytdlp_cache).await;
 
-    let mut cmd = new_bg_cmd("yt-dlp");
+    let mut cmd = new_ytdlp_cmd().await;
     cmd.args([
         "--ignore-config",
         "--no-plugin-dirs",
@@ -865,23 +991,25 @@ async fn resolve_direct_m4a_via_ytdlp(video_id: &str, client: Option<&str>) -> O
 /// Ultra-fast (~30ms) lossless container fixup (`m4a_dash` -> standard faststart `.m4a`)
 /// so WebView2 `<audio>` plays and seeks cleanly with zero re-encoding.
 async fn finalize_m4a_file(raw_tmp: &Path, target_m4a: &Path) -> Result<(), String> {
-    let fixed_tmp = target_m4a.with_extension("fixed.m4a");
-    let mut cmd = new_bg_cmd("ffmpeg");
-    cmd.args(["-y", "-v", "error", "-i"]);
-    cmd.arg(raw_tmp);
-    cmd.args(["-c", "copy", "-movflags", "+faststart"]);
-    cmd.arg(&fixed_tmp);
+    if find_existing_tool_bin("ffmpeg").is_some() {
+        let fixed_tmp = target_m4a.with_extension("fixed.m4a");
+        let mut cmd = new_bg_cmd("ffmpeg");
+        cmd.args(["-y", "-v", "error", "-i"]);
+        cmd.arg(raw_tmp);
+        cmd.args(["-c", "copy", "-movflags", "+faststart"]);
+        cmd.arg(&fixed_tmp);
 
-    if let Ok(out) = run_cmd_output_timeout(cmd, 15).await {
-        if out.status.success() && fixed_tmp.exists() {
-            let _ = tokio::fs::remove_file(raw_tmp).await;
-            tokio::fs::rename(&fixed_tmp, target_m4a)
-                .await
-                .map_err(|e| format!("Rename fixed M4A error: {e}"))?;
-            return Ok(());
+        if let Ok(out) = run_cmd_output_timeout(cmd, 15).await {
+            if out.status.success() && fixed_tmp.exists() {
+                let _ = tokio::fs::remove_file(raw_tmp).await;
+                tokio::fs::rename(&fixed_tmp, target_m4a)
+                    .await
+                    .map_err(|e| format!("Rename fixed M4A error: {e}"))?;
+                return Ok(());
+            }
         }
+        let _ = tokio::fs::remove_file(&fixed_tmp).await;
     }
-    let _ = tokio::fs::remove_file(&fixed_tmp).await;
     tokio::fs::rename(raw_tmp, target_m4a)
         .await
         .map_err(|e| format!("Rename M4A error: {e}"))?;
@@ -1083,48 +1211,68 @@ pub async fn load_youtube_music_audio_with_hints(
 
     let target_m4a = dir.join(format!("{}.m4a", picked.video_id));
     let vid_for_dl = picked.video_id.clone();
+    let dir_for_dl = dir.clone();
+
+    let find_cached_audio = |cache_root: &Path, vid: &str| -> Option<PathBuf> {
+        for ext in ["m4a", "webm", "opus", "mp3", "ogg"] {
+            let p = cache_root.join(format!("{vid}.{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    };
 
     let audio_fut = async {
         let lock = get_download_lock(&vid_for_dl).await;
         let _guard = lock.lock().await;
 
-        if target_m4a.exists() {
-            return Ok::<Option<f64>, String>(None);
+        if let Some(existing) = find_cached_audio(&dir_for_dl, &vid_for_dl) {
+            return Ok::<(PathBuf, Option<f64>), String>((existing, None));
         }
 
         // FAST PATH (~4.5s cold / ~0ms prefetched):
-        // Single yt-dlp JSON resolve with persistent player JS cache + 6x parallel 512KB Range download!
-        // Skips yt-dlp's blind 3.0s sleep, skips ffmpeg FixupM4a/re-encode, and skips ffprobe!
+        // Single yt-dlp resolve with persistent player JS cache + 6x parallel 512KB Range download!
+        // Works without ffmpeg or Node.js installed.
         if let Some(stream) = resolve_direct_m4a_via_ytdlp(&vid_for_dl, None).await {
             if download_stream_parallel(&stream, &target_m4a).await.is_ok() && target_m4a.exists() {
-                return Ok(stream.duration_sec);
+                return Ok((target_m4a.clone(), stream.duration_sec));
             }
         }
 
-        // FALLBACK PATH: yt-dlp with remote ejs + ffmpeg audio extraction
+        // FALLBACK PATH: bundled yt-dlp direct download (no ffmpeg or Node.js required;
+        // yt-dlp 2026+ uses visionos/default clients natively and handles CDN retries cleanly).
         let watch_url = format!("https://www.youtube.com/watch?v={}", vid_for_dl);
-        let template = dir.join(format!("{}.%(ext)s", vid_for_dl));
+        let template = dir_for_dl.join(format!("{}.%(ext)s", vid_for_dl));
+        let has_ffmpeg = find_existing_tool_bin("ffmpeg").is_some();
 
-        let strategies: &[&[&str]] = &[
-            &["--js-runtimes", "node", "--remote-components", "ejs:github", "-f", "140/bestaudio[ext=m4a]/bestaudio/best", "--extract-audio", "--audio-format", "m4a", "--audio-quality", "0", "-N", "4"],
-            &["--js-runtimes", "node", "--extractor-args", "youtube:player_client=ios", "-f", "140/bestaudio[ext=m4a]/bestaudio/best", "--extract-audio", "--audio-format", "m4a", "--audio-quality", "0"],
+        let mut strategies: Vec<&[&str]> = vec![
+            &["--js-runtimes", "node", "--remote-components", "ejs:github", "-f", "140/bestaudio[ext=m4a]", "--retries", "3", "-N", "4"],
+            &["--extractor-args", "youtube:player_client=visionos,web_safari", "-f", "140/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio", "--retries", "3"],
         ];
+        if has_ffmpeg {
+            strategies.push(&["--js-runtimes", "node", "--remote-components", "ejs:github", "-f", "140/bestaudio[ext=m4a]/bestaudio/best", "--extract-audio", "--audio-format", "m4a", "--audio-quality", "0", "-N", "4"]);
+        } else {
+            strategies.push(&["--js-runtimes", "node", "--remote-components", "ejs:github", "-f", "140/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio", "--retries", "3"]);
+        }
 
         let ytdlp_cache = ytdlp_cache_dir();
         let _ = tokio::fs::create_dir_all(&ytdlp_cache).await;
         let mut last_err = String::new();
         for extra_args in strategies {
-            let mut cmd = new_bg_cmd("yt-dlp");
-            cmd.args(*extra_args);
+            let mut cmd = new_ytdlp_cmd().await;
+            cmd.args(extra_args);
             cmd.args(["--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-warnings", "--no-update", "--socket-timeout", "12"]);
             cmd.arg("--cache-dir").arg(&ytdlp_cache);
             cmd.arg("-o").arg(&template);
             cmd.arg(&watch_url);
 
             match run_cmd_output_timeout(cmd, 40).await {
-                Ok(output) if output.status.success() && target_m4a.exists() => {
-                    last_err.clear();
-                    break;
+                Ok(output) if output.status.success() => {
+                    if let Some(found) = find_cached_audio(&dir_for_dl, &vid_for_dl) {
+                        return Ok((found, None));
+                    }
+                    last_err = "yt-dlp завершился без аудиофайла".to_string();
                 }
                 Ok(output) => {
                     let err_text = String::from_utf8_lossy(&output.stderr);
@@ -1140,20 +1288,20 @@ pub async fn load_youtube_music_audio_with_hints(
             }
         }
 
-        if !target_m4a.exists() {
-            return Err(format!("Ошибка загрузки аудио: {last_err}"));
+        if let Some(found) = find_cached_audio(&dir_for_dl, &vid_for_dl) {
+            return Ok((found, None));
         }
-        Ok(None)
+        Err(format!("Ошибка загрузки аудио: {last_err}"))
     };
 
     let (cover_opt, audio_res) = tokio::join!(cover_fut, audio_fut);
-    let direct_dur = audio_res?;
+    let (audio_file, direct_dur) = audio_res?;
 
     let cached_dur = DURATION_CACHE.read().await.get(&picked.video_id).copied();
     let real_duration = if let Some(d) = cached_dur.or(direct_dur) {
         d
     } else {
-        let probed = probe_audio_duration(&target_m4a)
+        let probed = probe_audio_duration(&audio_file)
             .await
             .or(picked.duration_sec)
             .or_else(|| target_duration_sec.map(|d| d as f64))
@@ -1163,7 +1311,7 @@ pub async fn load_youtube_music_audio_with_hints(
     };
 
     let stream_url = media_server
-        .register_audio(&picked.video_id, target_m4a.clone())
+        .register_audio(&picked.video_id, audio_file.clone())
         .await;
 
     let (cover_path, cover_url) = if let Some(cp) = cover_opt {
@@ -1191,7 +1339,7 @@ pub async fn load_youtube_music_audio_with_hints(
             picked.artist
         },
         duration_sec: real_duration,
-        file_path: target_m4a.to_string_lossy().into_owned(),
+        file_path: audio_file.to_string_lossy().into_owned(),
         stream_url,
         cover_path,
         cover_url,
@@ -1203,6 +1351,16 @@ pub async fn load_youtube_music_audio_with_hints(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn resolves_bundled_ytdlp() {
+        let found = find_existing_tool_bin("yt-dlp").expect("Bundled yt-dlp binary should be found");
+        assert!(found.is_file(), "Expected file at {found:?}");
+        assert!(
+            found.to_string_lossy().to_ascii_lowercase().contains("tools"),
+            "Expected bundled tools/yt-dlp, got {found:?}"
+        );
+    }
 
     #[tokio::test]
     #[ignore]

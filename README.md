@@ -19,8 +19,8 @@ Minimalist desktop lyrics search & 1:1 Rust video renderer built with **Rust + T
 
 ## Requirements
 
-- `yt-dlp` and `ffmpeg` / `ffprobe` in `PATH`
-- Node.js (used by `yt-dlp` JS runtime for YouTube Music extraction)
+- `yt-dlp` is **bundled** inside `src-tauri/tools/yt-dlp.exe` and included automatically in builds/installers (with automatic download fallback if missing)
+- `ffmpeg` / `ffprobe` in `PATH` (for MP4/MOV video rendering)
 
 ## Development & Build
 

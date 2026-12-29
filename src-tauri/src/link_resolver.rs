@@ -5,10 +5,6 @@ use regex::Regex;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::process::Command;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 static LINK_CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
@@ -329,10 +325,7 @@ async fn resolve_youtube_ytdlp(video_id: &str, is_music: bool) -> Result<Resolve
         format!("https://www.youtube.com/watch?v={video_id}")
     };
 
-    let mut cmd = Command::new("yt-dlp");
-    cmd.stdin(std::process::Stdio::null());
-    cmd.kill_on_drop(true);
-    cmd.env("PYTHONUTF8", "1");
+    let mut cmd = crate::ytmusic::new_ytdlp_cmd().await;
     cmd.args([
         "--ignore-config",
         "--no-plugin-dirs",
@@ -345,8 +338,6 @@ async fn resolve_youtube_ytdlp(video_id: &str, is_music: bool) -> Result<Resolve
         "12",
         &url,
     ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
 
     let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
         .await
