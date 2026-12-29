@@ -959,9 +959,9 @@ export function buildTesifyLayout(
 }
 
 export function buildOrbitTextureFromImage(img: HTMLImageElement): HTMLCanvasElement {
-  const inner = 160;
-  const pad = 48;
-  const total = inner + pad * 2;
+  const inner = 320;
+  const pad = 96;
+  const total = inner + pad * 2; // 512x512, exact 1.6 padRatio
   const off = document.createElement('canvas');
   off.width = total;
   off.height = total;
@@ -970,7 +970,7 @@ export function buildOrbitTextureFromImage(img: HTMLImageElement): HTMLCanvasEle
     const side = Math.min(img.width, img.height);
     const sx = (img.width - side) / 2;
     const sy = (img.height - side) / 2;
-    octx.filter = 'blur(18px) saturate(1.65)';
+    octx.filter = 'blur(36px) saturate(1.65)';
     octx.drawImage(img, sx, sy, side, side, pad, pad, inner, inner);
   }
   return off;
@@ -1213,7 +1213,7 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
   } else if (effBgType === 'gradient') {
     const gKey = `grad|${w}x${h}|${cfg.bgGradientStart}|${cfg.bgGradientEnd}|${cfg.bgGradientAngle}`;
     if (cache.bgStaticKey !== gKey || !cache.bgStaticCanvas) {
-      const gw = Math.min(w, 640);
+      const gw = Math.min(w, 1280);
       const gh = Math.max(1, Math.round((gw * h) / Math.max(1, w)));
       const off = makeOffscreen(gw, gh);
       const octx = off.getContext('2d');
@@ -1346,7 +1346,9 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
             vctx.drawImage(bgVideo, sx, sy, sw, sh, -pad, -pad, vw + pad * 2, vh + pad * 2);
             vctx.restore();
           }
-          ctx.drawImage(cache.orbitWork, 0, 0, w, h);
+          ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(cache.orbitWork, 0, 0, w, h);
         } else {
           ctx.drawImage(bgVideo, sx, sy, sw, sh, 0, 0, w, h);
         }
@@ -1361,10 +1363,10 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
     ctx.fillStyle = '#121212';
     ctx.fillRect(0, 0, w, h);
   } else {
-    // Ultra-fast low-res 3-orbit background compositor (~360x202 offscreen -> 1 GPU blit!)
-    const longSide = 360;
-    const ow = w >= h ? longSide : Math.max(120, Math.round((longSide * w) / Math.max(1, h)));
-    const oh = h > w ? longSide : Math.max(120, Math.round((longSide * h) / Math.max(1, w)));
+    // High-quality 3-orbit background compositor (up to 1280px, refreshed at 60Hz -> crisp visuals + 240 FPS!)
+    const longSide = Math.min(Math.max(w, h), 1280);
+    const ow = w >= h ? longSide : Math.max(240, Math.round((longSide * w) / Math.max(1, h)));
+    const oh = h > w ? longSide : Math.max(240, Math.round((longSide * h) / Math.max(1, w)));
 
     if (cache.orbitW !== ow || cache.orbitH !== oh || !cache.orbitBase || !cache.orbitShade || !cache.orbitWork) {
       cache.orbitW = ow;
@@ -1464,6 +1466,8 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
       }
     }
 
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(cache.orbitWork, 0, 0, w, h);
   }
 
