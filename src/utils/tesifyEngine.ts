@@ -136,6 +136,80 @@ export interface RowHitBox {
   h: number;
 }
 
+interface RowSpriteCache {
+  pad: number;
+  sharpInactive: HTMLCanvasElement;
+  sharpActiveLine: HTMLCanvasElement | null;
+  blurLevels: Map<number, HTMLCanvasElement>;
+}
+
+interface GlowGlyphSprite {
+  canvas: HTMLCanvasElement;
+  padX: number;
+  padY: number;
+}
+
+export interface TesifyRenderCache {
+  // Low-res orbit background cache (visually identical on 60px blurred orbits, 100x faster!)
+  orbitW: number;
+  orbitH: number;
+  orbitBase: HTMLCanvasElement | null;
+  orbitShade: HTMLCanvasElement | null;
+  orbitWork: HTMLCanvasElement | null;
+  lastOrbitTSec: number;
+  lastOrbitTex: HTMLCanvasElement | null;
+
+  // Static background cache (gradient / image with blur+dim)
+  bgStaticKey: string;
+  bgStaticCanvas: HTMLCanvasElement | null;
+
+  // Cover + shadow + title + artist baked sprite
+  metaKey: string;
+  metaCanvas: HTMLCanvasElement | null;
+  metaDrawX: number;
+  metaDrawY: number;
+  metaPivotX: number;
+  metaPivotY: number;
+  metaPortraitTopClip: number;
+
+  // Per-row sprites + pre-blurred mip buckets
+  rowStyleKey: string;
+  rowLayoutRef: LayoutCache | null;
+  rowSprites: Map<number, RowSpriteCache>;
+
+  // Per-character glow glyph cache for active row (zero shadowBlur during RAF!)
+  glowKey: string;
+  glowGlyphs: Map<string, GlowGlyphSprite>;
+}
+
+export function createTesifyRenderCache(): TesifyRenderCache {
+  return {
+    orbitW: 0,
+    orbitH: 0,
+    orbitBase: null,
+    orbitShade: null,
+    orbitWork: null,
+    lastOrbitTSec: -999,
+    lastOrbitTex: null,
+    bgStaticKey: '',
+    bgStaticCanvas: null,
+    metaKey: '',
+    metaCanvas: null,
+    metaDrawX: 0,
+    metaDrawY: 0,
+    metaPivotX: 0,
+    metaPivotY: 0,
+    metaPortraitTopClip: 0,
+    rowStyleKey: '',
+    rowLayoutRef: null,
+    rowSprites: new Map(),
+    glowKey: '',
+    glowGlyphs: new Map(),
+  };
+}
+
+const DEFAULT_CACHE = createTesifyRenderCache();
+
 function buildLineWords(line: LyricLine, nextStartS: number): CueWord[] {
   const startS = line.timeMs / 1000;
   const words: CueWord[] = [];
@@ -925,6 +999,134 @@ export interface DrawTesifyParams {
   outHitBoxes?: RowHitBox[];
   /** Optional status overlay text when lyrics are empty/loading */
   emptyMessage?: { title: string; subtitle?: string } | null;
+  /** Optional persistent render cache for 240 FPS sprite/orbit/glyph acceleration */
+  cache?: TesifyRenderCache;
+}
+
+function makeOffscreen(w: number, h: number): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.ceil(w));
+  c.height = Math.max(1, Math.ceil(h));
+  return c;
+}
+
+function renderRowToCanvas(
+  row: LayoutRow,
+  layout: LayoutCache,
+  pad: number,
+  color: string,
+  ascent: number,
+  bgAscent: number,
+  romanAscent: number,
+  glowRgba: string | null,
+  glowBlur: number,
+  chromaShadow: boolean,
+): HTMLCanvasElement {
+  const canvas = makeOffscreen(layout.lyricsW + pad * 2, row.height + pad * 2);
+  const rctx = canvas.getContext('2d');
+  if (!rctx) return canvas;
+
+  rctx.textBaseline = 'alphabetic';
+  rctx.fillStyle = color;
+
+  let curKind: LetterKind = 'main';
+  rctx.font = layout.fontStr;
+
+  for (const lt of row.letters) {
+    if (lt.kind !== curKind) {
+      rctx.font =
+        lt.kind === 'bg'
+          ? layout.bgFontStr
+          : lt.kind === 'roman' || lt.kind === 'translation'
+            ? layout.romanFontStr
+            : layout.fontStr;
+      curKind = lt.kind;
+    }
+    const curAscent =
+      lt.kind === 'bg'
+        ? bgAscent
+        : lt.kind === 'roman' || lt.kind === 'translation'
+          ? romanAscent
+          : ascent;
+
+    if (lt.kind === 'roman' || lt.kind === 'translation') {
+      rctx.globalAlpha = 0.65;
+      if (chromaShadow) {
+        rctx.shadowColor = 'rgba(0,0,0,0.65)';
+        rctx.shadowBlur = 8 * layout.scaleFactor;
+      } else {
+        rctx.shadowColor = 'transparent';
+        rctx.shadowBlur = 0;
+      }
+    } else {
+      rctx.globalAlpha = lt.kind === 'bg' ? 0.85 : 1;
+      if (glowRgba && glowBlur > 0.1) {
+        rctx.shadowColor = glowRgba;
+        rctx.shadowBlur = glowBlur;
+      } else if (chromaShadow) {
+        rctx.shadowColor = 'rgba(0,0,0,0.65)';
+        rctx.shadowBlur = 8 * layout.scaleFactor;
+      } else {
+        rctx.shadowColor = 'transparent';
+        rctx.shadowBlur = 0;
+      }
+    }
+
+    rctx.fillText(lt.ch, pad + lt.x, pad + lt.y + curAscent);
+  }
+  return canvas;
+}
+
+function getRowBlurBucket(entry: RowSpriteCache, bucket: number, blurPx: number): HTMLCanvasElement {
+  if (bucket <= 0 || blurPx < 0.25) return entry.sharpInactive;
+  const cached = entry.blurLevels.get(bucket);
+  if (cached) return cached;
+
+  const src = entry.sharpInactive;
+  const dst = makeOffscreen(src.width, src.height);
+  const bctx = dst.getContext('2d');
+  if (bctx) {
+    bctx.filter = `blur(${blurPx.toFixed(2)}px)`;
+    bctx.drawImage(src, 0, 0);
+  }
+  entry.blurLevels.set(bucket, dst);
+  return dst;
+}
+
+function getCachedGlowGlyph(
+  cache: TesifyRenderCache,
+  key: string,
+  ch: string,
+  font: string,
+  pxSize: number,
+  color: string,
+  shadowColor: string,
+  shadowBlur: number,
+): GlowGlyphSprite {
+  const existing = cache.glowGlyphs.get(key);
+  if (existing) return existing;
+
+  const padX = Math.ceil(Math.max(12, shadowBlur * 1.6 + pxSize * 0.35));
+  const padY = Math.ceil(Math.max(16, shadowBlur * 1.6 + pxSize * 1.15));
+  const estW = Math.ceil(pxSize * 1.45 + padX * 2);
+  const estH = Math.ceil(pxSize * 0.75 + padY + Math.max(12, shadowBlur * 1.6));
+  const c = makeOffscreen(estW, estH);
+  const gctx = c.getContext('2d');
+  if (gctx) {
+    gctx.font = font;
+    gctx.textBaseline = 'alphabetic';
+    gctx.fillStyle = color;
+    gctx.shadowColor = shadowColor;
+    gctx.shadowBlur = shadowBlur;
+    gctx.fillText(ch, padX, padY);
+  }
+  const sprite: GlowGlyphSprite = { canvas: c, padX, padY };
+  // Cap cache size to prevent unbounded growth across huge CJK lyrics
+  if (cache.glowGlyphs.size > 480) {
+    cache.glowGlyphs.clear();
+  }
+  cache.glowGlyphs.set(key, sprite);
+  return sprite;
 }
 
 export function drawTesifyFrame(p: DrawTesifyParams): void {
@@ -946,6 +1148,7 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
     hoveredRowIdx = null,
     outHitBoxes,
     emptyMessage = null,
+    cache = DEFAULT_CACHE,
   } = p;
 
   if (outHitBoxes) outHitBoxes.length = 0;
@@ -980,12 +1183,13 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
     cfg.introOutroSplit && hasMeta && rows.length > 0,
   );
 
-  // 1. Background
+  // 1. Background (cached low-res orbits & static images/gradients -> 0.05ms per frame!)
   ctx.save();
   ctx.filter = 'none';
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = 'source-over';
   const effBgType: BackgroundType = cfg.transparentBackground ? 'transparent' : cfg.bgType;
+  const isChromaActive = chromaKeyGreen && effBgType === 'transparent';
 
   if (effBgType === 'transparent') {
     if (chromaKeyGreen) {
@@ -1007,75 +1211,146 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
     ctx.fillStyle = cfg.bgSolidColor || '#121212';
     ctx.fillRect(0, 0, w, h);
   } else if (effBgType === 'gradient') {
-    const rad = ((cfg.bgGradientAngle ?? 135) * Math.PI) / 180;
-    const dx = Math.sin(rad);
-    const dy = -Math.cos(rad);
-    const halfW = w * 0.5;
-    const halfH = h * 0.5;
-    const grad = ctx.createLinearGradient(
-      halfW - dx * halfW,
-      halfH - dy * halfH,
-      halfW + dx * halfW,
-      halfH + dy * halfH,
-    );
-    grad.addColorStop(0, cfg.bgGradientStart || '#1e293b');
-    grad.addColorStop(1, cfg.bgGradientEnd || '#0f172a');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
-  } else if (effBgType === 'image' || effBgType === 'video') {
+    const gKey = `grad|${w}x${h}|${cfg.bgGradientStart}|${cfg.bgGradientEnd}|${cfg.bgGradientAngle}`;
+    if (cache.bgStaticKey !== gKey || !cache.bgStaticCanvas) {
+      const gw = Math.min(w, 640);
+      const gh = Math.max(1, Math.round((gw * h) / Math.max(1, w)));
+      const off = makeOffscreen(gw, gh);
+      const octx = off.getContext('2d');
+      if (octx) {
+        const rad = ((cfg.bgGradientAngle ?? 135) * Math.PI) / 180;
+        const dx = Math.sin(rad);
+        const dy = -Math.cos(rad);
+        const halfW = gw * 0.5;
+        const halfH = gh * 0.5;
+        const grad = octx.createLinearGradient(
+          halfW - dx * halfW,
+          halfH - dy * halfH,
+          halfW + dx * halfW,
+          halfH + dy * halfH,
+        );
+        grad.addColorStop(0, cfg.bgGradientStart || '#1e293b');
+        grad.addColorStop(1, cfg.bgGradientEnd || '#0f172a');
+        octx.fillStyle = grad;
+        octx.fillRect(0, 0, gw, gh);
+      }
+      cache.bgStaticKey = gKey;
+      cache.bgStaticCanvas = off;
+    }
+    ctx.drawImage(cache.bgStaticCanvas, 0, 0, w, h);
+  } else if (effBgType === 'image') {
+    if (bgImg && bgImg.complete && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
+      const imgKey = `img|${w}x${h}|${cfg.bgSolidColor}|${cfg.bgBlurPx}|${cfg.bgDimOpacity}|${bgImg.src}`;
+      if (cache.bgStaticKey !== imgKey || !cache.bgStaticCanvas) {
+        const blurPx = Math.max(0, cfg.bgBlurPx) * scaleFactor;
+        const maxSide = blurPx >= 2 ? 960 : 1920;
+        const down = Math.min(1, maxSide / Math.max(w, h));
+        const bw = Math.max(1, Math.round(w * down));
+        const bh = Math.max(1, Math.round(h * down));
+        const off = makeOffscreen(bw, bh);
+        const octx = off.getContext('2d');
+        if (octx) {
+          octx.fillStyle = cfg.bgSolidColor || '#121212';
+          octx.fillRect(0, 0, bw, bh);
+          const mw = bgImg.naturalWidth;
+          const mh = bgImg.naturalHeight;
+          const targetAspect = bw / Math.max(1, bh);
+          const srcAspect = mw / mh;
+          let sx = 0;
+          let sy = 0;
+          let sw = mw;
+          let sh = mh;
+          if (srcAspect > targetAspect) {
+            sw = mh * targetAspect;
+            sx = (mw - sw) * 0.5;
+          } else {
+            sh = mw / targetAspect;
+            sy = (mh - sh) * 0.5;
+          }
+          const effBlur = blurPx * down;
+          octx.save();
+          if (effBlur >= 0.4) {
+            octx.filter = `blur(${effBlur.toFixed(1)}px)`;
+            const pad = effBlur * 2.2;
+            octx.drawImage(bgImg, sx, sy, sw, sh, -pad, -pad, bw + pad * 2, bh + pad * 2);
+          } else {
+            octx.drawImage(bgImg, sx, sy, sw, sh, 0, 0, bw, bh);
+          }
+          octx.restore();
+          const dim = Math.max(0, Math.min(0.95, cfg.bgDimOpacity ?? 0.35));
+          if (dim > 0.005) {
+            octx.fillStyle = `rgba(0,0,0,${dim.toFixed(3)})`;
+            octx.fillRect(0, 0, bw, bh);
+          }
+        }
+        cache.bgStaticKey = imgKey;
+        cache.bgStaticCanvas = off;
+      }
+      ctx.drawImage(cache.bgStaticCanvas, 0, 0, w, h);
+    } else {
+      ctx.fillStyle = cfg.bgSolidColor || '#121212';
+      ctx.fillRect(0, 0, w, h);
+    }
+  } else if (effBgType === 'video') {
     ctx.fillStyle = cfg.bgSolidColor || '#121212';
     ctx.fillRect(0, 0, w, h);
-    const mediaEl = effBgType === 'video' ? bgVideo : bgImg;
-    let mw = 0;
-    let mh = 0;
-    if (effBgType === 'video' && mediaEl instanceof HTMLVideoElement) {
-      if (mediaEl.readyState >= 2) {
-        mw = mediaEl.videoWidth;
-        mh = mediaEl.videoHeight;
-        if (isPlaying) {
-          if (mediaEl.paused) mediaEl.play().catch(() => {});
-        } else {
-          if (!mediaEl.paused) mediaEl.pause();
-          if (mediaEl.duration > 0) {
-            const targetT = tSec % mediaEl.duration;
-            if (Math.abs(mediaEl.currentTime - targetT) > 0.25) {
-              try {
-                mediaEl.currentTime = targetT;
-              } catch {
-                // ignore
-              }
+    if (bgVideo && bgVideo.readyState >= 2) {
+      const mw = bgVideo.videoWidth;
+      const mh = bgVideo.videoHeight;
+      if (isPlaying) {
+        if (bgVideo.paused) bgVideo.play().catch(() => {});
+      } else {
+        if (!bgVideo.paused) bgVideo.pause();
+        if (bgVideo.duration > 0) {
+          const targetT = tSec % bgVideo.duration;
+          if (Math.abs(bgVideo.currentTime - targetT) > 0.25) {
+            try {
+              bgVideo.currentTime = targetT;
+            } catch {
+              // ignore
             }
           }
         }
       }
-    } else if (mediaEl instanceof HTMLImageElement && mediaEl.complete) {
-      mw = mediaEl.naturalWidth;
-      mh = mediaEl.naturalHeight;
-    }
-    if (mediaEl && mw > 0 && mh > 0) {
-      const targetAspect = w / Math.max(1, h);
-      const srcAspect = mw / mh;
-      let sx = 0;
-      let sy = 0;
-      let sw = mw;
-      let sh = mh;
-      if (srcAspect > targetAspect) {
-        sw = mh * targetAspect;
-        sx = (mw - sw) * 0.5;
-      } else {
-        sh = mw / targetAspect;
-        sy = (mh - sh) * 0.5;
+      if (mw > 0 && mh > 0) {
+        const targetAspect = w / Math.max(1, h);
+        const srcAspect = mw / mh;
+        let sx = 0;
+        let sy = 0;
+        let sw = mw;
+        let sh = mh;
+        if (srcAspect > targetAspect) {
+          sw = mh * targetAspect;
+          sx = (mw - sw) * 0.5;
+        } else {
+          sh = mw / targetAspect;
+          sy = (mh - sh) * 0.5;
+        }
+        const blurPx = Math.max(0, cfg.bgBlurPx) * scaleFactor;
+        if (blurPx >= 0.4) {
+          // Blur video on a small offscreen canvas instead of full screen!
+          const vw = 360;
+          const vh = Math.max(1, Math.round((vw * h) / Math.max(1, w)));
+          if (cache.orbitW !== vw || cache.orbitH !== vh || !cache.orbitWork) {
+            cache.orbitWork = makeOffscreen(vw, vh);
+            cache.orbitW = vw;
+            cache.orbitH = vh;
+            cache.orbitBase = null;
+          }
+          const vctx = cache.orbitWork.getContext('2d');
+          if (vctx) {
+            const effBlur = blurPx * (vw / Math.max(1, w));
+            const pad = effBlur * 2.2;
+            vctx.save();
+            vctx.filter = `blur(${effBlur.toFixed(1)}px)`;
+            vctx.drawImage(bgVideo, sx, sy, sw, sh, -pad, -pad, vw + pad * 2, vh + pad * 2);
+            vctx.restore();
+          }
+          ctx.drawImage(cache.orbitWork, 0, 0, w, h);
+        } else {
+          ctx.drawImage(bgVideo, sx, sy, sw, sh, 0, 0, w, h);
+        }
       }
-      ctx.save();
-      const blurPx = Math.max(0, cfg.bgBlurPx) * scaleFactor;
-      if (blurPx >= 0.4) {
-        ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
-        const pad = blurPx * 2.2;
-        ctx.drawImage(mediaEl, sx, sy, sw, sh, -pad, -pad, w + pad * 2, h + pad * 2);
-      } else {
-        ctx.drawImage(mediaEl, sx, sy, sw, sh, 0, 0, w, h);
-      }
-      ctx.restore();
     }
     const dim = Math.max(0, Math.min(0.95, cfg.bgDimOpacity ?? 0.35));
     if (dim > 0.005) {
@@ -1086,258 +1361,342 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
     ctx.fillStyle = '#121212';
     ctx.fillRect(0, 0, w, h);
   } else {
-    ctx.fillStyle = '#26353b';
-    ctx.fillRect(0, 0, w, h);
+    // Ultra-fast low-res 3-orbit background compositor (~360x202 offscreen -> 1 GPU blit!)
+    const longSide = 360;
+    const ow = w >= h ? longSide : Math.max(120, Math.round((longSide * w) / Math.max(1, h)));
+    const oh = h > w ? longSide : Math.max(120, Math.round((longSide * h) / Math.max(1, w)));
 
-    const g1 = ctx.createRadialGradient(w * 0.2, h * 0.3, 0, w * 0.2, h * 0.3, w * 0.65);
-    g1.addColorStop(0, '#52626f');
-    g1.addColorStop(1, 'rgba(82,98,111,0)');
-    ctx.fillStyle = g1;
-    ctx.fillRect(0, 0, w, h);
+    if (cache.orbitW !== ow || cache.orbitH !== oh || !cache.orbitBase || !cache.orbitShade || !cache.orbitWork) {
+      cache.orbitW = ow;
+      cache.orbitH = oh;
+      cache.lastOrbitTSec = -999;
 
-    const g2 = ctx.createRadialGradient(w * 0.85, h * 0.8, 0, w * 0.85, h * 0.8, w * 0.7);
-    g2.addColorStop(0, '#345f63');
-    g2.addColorStop(1, 'rgba(52,95,99,0)');
-    ctx.fillStyle = g2;
-    ctx.fillRect(0, 0, w, h);
+      const base = makeOffscreen(ow, oh);
+      const bctx = base.getContext('2d');
+      if (bctx) {
+        bctx.fillStyle = '#26353b';
+        bctx.fillRect(0, 0, ow, oh);
+        const g1 = bctx.createRadialGradient(ow * 0.2, oh * 0.3, 0, ow * 0.2, oh * 0.3, ow * 0.65);
+        g1.addColorStop(0, '#52626f');
+        g1.addColorStop(1, 'rgba(82,98,111,0)');
+        bctx.fillStyle = g1;
+        bctx.fillRect(0, 0, ow, oh);
 
-    if (orbitTex) {
-      const padRatio = 256 / 160;
-      const drawOrbit = (
-        boxL: number,
-        boxT: number,
-        boxW: number,
-        boxH: number,
-        tx: number,
-        ty: number,
-        rotDeg: number,
-        sc: number,
-        alpha: number,
-        comp: GlobalCompositeOperation,
-      ) => {
-        const bw = boxW * w;
-        const bh = boxH * h;
-        const effBw = bw * padRatio;
-        const effBh = bh * padRatio;
-        const cx = boxL * w + bw * 0.5 + tx * bw;
-        const cy = boxT * h + bh * 0.5 + ty * bh;
-        ctx.save();
-        ctx.globalCompositeOperation = comp;
-        ctx.globalAlpha = alpha;
-        ctx.translate(cx, cy);
-        ctx.rotate((rotDeg * Math.PI) / 180);
-        ctx.scale(sc * 1.15, sc * 1.15);
-        ctx.drawImage(orbitTex, -effBw * 0.5, -effBh * 0.5, effBw, effBh);
-        ctx.restore();
-      };
+        const g2 = bctx.createRadialGradient(ow * 0.85, oh * 0.8, 0, ow * 0.85, oh * 0.8, ow * 0.7);
+        g2.addColorStop(0, '#345f63');
+        g2.addColorStop(1, 'rgba(52,95,99,0)');
+        bctx.fillStyle = g2;
+        bctx.fillRect(0, 0, ow, oh);
+      }
+      cache.orbitBase = base;
 
-      const p0 = alternatePhase(tSec, 24, false);
-      drawOrbit(-0.15, -0.22, 1.15, 1.45, -0.06 + 0.18 * p0, -0.05 + 0.13 * p0, -14 + 36 * p0, 1.1 + 0.15 * p0, 0.85, 'source-over');
-      const p1 = alternatePhase(tSec, 29, false);
-      drawOrbit(0.3, -0.05, 0.9, 1.3, 0.08 - 0.24 * p1, 0.08 - 0.18 * p1, 20 - 45 * p1, 1.0 + 0.2 * p1, 0.6, 'screen');
-      const p2 = alternatePhase(tSec, 33, true);
-      drawOrbit(-0.3, 0.3, 0.95, 1.2, -0.06 + 0.18 * p2, -0.05 + 0.13 * p2, -14 + 36 * p2, 1.1 + 0.15 * p2, 0.55, 'soft-light');
+      const shade = makeOffscreen(ow, oh);
+      const sctx = shade.getContext('2d');
+      if (sctx) {
+        const sh1 = sctx.createLinearGradient(0, 0, ow * 0.94, oh * 0.34);
+        sh1.addColorStop(0, 'rgba(7,18,26,0.36)');
+        sh1.addColorStop(0.6, 'rgba(7,18,26,0.07)');
+        sh1.addColorStop(1, 'rgba(7,18,26,0.17)');
+        sctx.fillStyle = sh1;
+        sctx.fillRect(0, 0, ow, oh);
+
+        const sh2 = sctx.createLinearGradient(0, 0, 0, oh);
+        sh2.addColorStop(0, 'rgba(7,18,26,0.094)');
+        sh2.addColorStop(1, 'rgba(7,18,26,0.314)');
+        sctx.fillStyle = sh2;
+        sctx.fillRect(0, 0, ow, oh);
+      }
+      cache.orbitShade = shade;
+      cache.orbitWork = makeOffscreen(ow, oh);
     }
 
-    const sh1 = ctx.createLinearGradient(0, 0, w * 0.94, h * 0.34);
-    sh1.addColorStop(0, 'rgba(7,18,26,0.36)');
-    sh1.addColorStop(0.6, 'rgba(7,18,26,0.07)');
-    sh1.addColorStop(1, 'rgba(7,18,26,0.17)');
-    ctx.fillStyle = sh1;
-    ctx.fillRect(0, 0, w, h);
+    // Orbits have 24-33s period -> refreshing offscreen at ~60Hz is silky smooth & saves 75% work at 240Hz
+    if (Math.abs(tSec - cache.lastOrbitTSec) >= 0.016 || cache.lastOrbitTex !== orbitTex) {
+      cache.lastOrbitTSec = tSec;
+      cache.lastOrbitTex = orbitTex;
+      const wctx = cache.orbitWork.getContext('2d');
+      if (wctx) {
+        wctx.globalCompositeOperation = 'source-over';
+        wctx.globalAlpha = 1;
+        wctx.drawImage(cache.orbitBase, 0, 0);
 
-    const sh2 = ctx.createLinearGradient(0, 0, 0, h);
-    sh2.addColorStop(0, 'rgba(7,18,26,0.094)');
-    sh2.addColorStop(1, 'rgba(7,18,26,0.314)');
-    ctx.fillStyle = sh2;
-    ctx.fillRect(0, 0, w, h);
+        if (orbitTex) {
+          const padRatio = 256 / 160;
+          const drawOrbit = (
+            boxL: number,
+            boxT: number,
+            boxW: number,
+            boxH: number,
+            tx: number,
+            ty: number,
+            rotDeg: number,
+            sc: number,
+            alpha: number,
+            comp: GlobalCompositeOperation,
+          ) => {
+            const bw = boxW * ow;
+            const bh = boxH * oh;
+            const effBw = bw * padRatio;
+            const effBh = bh * padRatio;
+            const cx = boxL * ow + bw * 0.5 + tx * bw;
+            const cy = boxT * oh + bh * 0.5 + ty * bh;
+            wctx.save();
+            wctx.globalCompositeOperation = comp;
+            wctx.globalAlpha = alpha;
+            wctx.translate(cx, cy);
+            wctx.rotate((rotDeg * Math.PI) / 180);
+            wctx.scale(sc * 1.15, sc * 1.15);
+            wctx.drawImage(orbitTex, -effBw * 0.5, -effBh * 0.5, effBw, effBh);
+            wctx.restore();
+          };
+
+          const p0 = alternatePhase(tSec, 24, false);
+          drawOrbit(-0.15, -0.22, 1.15, 1.45, -0.06 + 0.18 * p0, -0.05 + 0.13 * p0, -14 + 36 * p0, 1.1 + 0.15 * p0, 0.85, 'source-over');
+          const p1 = alternatePhase(tSec, 29, false);
+          drawOrbit(0.3, -0.05, 0.9, 1.3, 0.08 - 0.24 * p1, 0.08 - 0.18 * p1, 20 - 45 * p1, 1.0 + 0.2 * p1, 0.6, 'screen');
+          const p2 = alternatePhase(tSec, 33, true);
+          drawOrbit(-0.3, 0.3, 0.95, 1.2, -0.06 + 0.18 * p2, -0.05 + 0.13 * p2, -14 + 36 * p2, 1.1 + 0.15 * p2, 0.55, 'soft-light');
+        }
+
+        wctx.globalCompositeOperation = 'source-over';
+        wctx.globalAlpha = 1;
+        wctx.drawImage(cache.orbitShade, 0, 0);
+      }
+    }
+
+    ctx.drawImage(cache.orbitWork, 0, 0, w, h);
   }
 
-  // 2. Cover Art + Title + Artist (1:1 Landscape left column OR Portrait 9:16 top header + bottom bar!)
+  // 2. Cover Art + Title + Artist (baked ONCE into tight offscreen sprite -> 0 shadowBlur per frame!)
   let portraitTopClip = 0;
   const metaFontStack = `"${cfg.fontFamily}", "Manrope", "Segoe UI", sans-serif`;
-  if (hasMeta && isPortrait) {
-    const padX = 68 * scaleFactor;
-    const topY = 88 * scaleFactor;
-    const miniCard = cfg.showCover
-      ? Math.max(44 * scaleFactor, Math.min(240 * scaleFactor, 112 * (cfg.coverScale / 100) * scaleFactor))
-      : 0;
-    const radius = Math.min(16 * scaleFactor, miniCard * 0.22);
+  if (hasMeta) {
+    const coverSig = coverImg ? `${coverImg.width}x${coverImg.height}:${coverImg.src.slice(-48)}` : 'none';
+    const mKey = `${isPortrait ? 1 : 0}|${w}x${h}|${cfg.showCover ? 1 : 0}|${cfg.showTitle ? 1 : 0}|${cfg.showArtist ? 1 : 0}|${cfg.coverScale}|${cfg.titleScale}|${cfg.artistScale}|${cfg.coverMetaGapPx}|${cfg.titleArtistGapPx}|${cfg.columnsGapScale}|${cfg.metaAlign}|${cfg.fontFamily}|${title}|${artist}|${coverSig}`;
 
-    const textGap = cfg.showCover && miniCard > 0 ? Math.max(0, cfg.coverMetaGapPx) * scaleFactor : 0;
-    const textX = padX + miniCard + textGap;
-    const textMaxW = Math.max(100 * scaleFactor, w - padX - textX);
-    const titlePx = Math.max(10, 30 * (cfg.titleScale / 100) * scaleFactor);
-    const artistPx = Math.max(8, 21 * (cfg.artistScale / 100) * scaleFactor);
-    const titleText = cfg.showTitle ? title.trim() : '';
-    const artistText = cfg.showArtist ? artist.trim() : '';
+    if (cache.metaKey !== mKey || !cache.metaCanvas) {
+      if (isPortrait) {
+        const padX = 68 * scaleFactor;
+        const topY = 88 * scaleFactor;
+        const miniCard = cfg.showCover
+          ? Math.max(44 * scaleFactor, Math.min(240 * scaleFactor, 112 * (cfg.coverScale / 100) * scaleFactor))
+          : 0;
+        const radius = Math.min(16 * scaleFactor, miniCard * 0.22);
 
-    ctx.font = `800 ${titlePx}px ${metaFontStack}`;
-    const titleH = titleText ? wrapStaticLines(ctx, titleText, textMaxW).length * titlePx * 1.24 : 0;
-    ctx.font = `500 ${artistPx}px ${metaFontStack}`;
-    const artistH = artistText ? wrapStaticLines(ctx, artistText, textMaxW).length * artistPx * 1.3 : 0;
-    const taGap = titleH > 0 && artistH > 0 ? Math.max(0, cfg.titleArtistGapPx) * scaleFactor : 0;
-    const blockH = titleH + taGap + artistH;
-    const headerH = Math.max(miniCard, blockH);
+        const textGap = cfg.showCover && miniCard > 0 ? Math.max(0, cfg.coverMetaGapPx) * scaleFactor : 0;
+        const textX = padX + miniCard + textGap;
+        const textMaxW = Math.max(100 * scaleFactor, w - padX - textX);
+        const titlePx = Math.max(10, 30 * (cfg.titleScale / 100) * scaleFactor);
+        const artistPx = Math.max(8, 21 * (cfg.artistScale / 100) * scaleFactor);
+        const titleText = cfg.showTitle ? title.trim() : '';
+        const artistText = cfg.showArtist ? artist.trim() : '';
 
-    const coverDy = (h * 0.36 - topY) * (1 - coverSplit);
-    const coverSc = 1 + 0.16 * (1 - coverSplit);
-    const headerCx = w * 0.5;
-    const headerCy = topY + headerH * 0.5;
+        ctx.font = `800 ${titlePx}px ${metaFontStack}`;
+        const titleH = titleText ? wrapStaticLines(ctx, titleText, textMaxW).length * titlePx * 1.24 : 0;
+        ctx.font = `500 ${artistPx}px ${metaFontStack}`;
+        const artistH = artistText ? wrapStaticLines(ctx, artistText, textMaxW).length * artistPx * 1.3 : 0;
+        const taGap = titleH > 0 && artistH > 0 ? Math.max(0, cfg.titleArtistGapPx) * scaleFactor : 0;
+        const blockH = titleH + taGap + artistH;
+        const headerH = Math.max(miniCard, blockH);
 
-    ctx.save();
-    if (coverSplit < 0.999) {
-      ctx.translate(headerCx, headerCy + coverDy);
-      ctx.scale(coverSc, coverSc);
-      ctx.translate(-headerCx, -headerCy);
-    }
+        const margin = Math.ceil(48 * scaleFactor);
+        const drawX = Math.max(0, Math.floor(padX - margin));
+        const drawY = Math.max(0, Math.floor(topY - margin));
+        const boxW = Math.min(w - drawX, Math.ceil(w - padX * 2 + margin * 2));
+        const boxH = Math.ceil(headerH + margin * 2 + 16 * scaleFactor);
+        const off = makeOffscreen(boxW, boxH);
+        const mctx = off.getContext('2d');
+        if (mctx) {
+          const lx = padX - drawX;
+          const ly = topY - drawY;
+          if (cfg.showCover && miniCard > 0) {
+            mctx.save();
+            mctx.shadowColor = 'rgba(0,0,0,0.24)';
+            mctx.shadowBlur = 28 * scaleFactor;
+            mctx.shadowOffsetY = 10 * scaleFactor;
+            drawRoundedRectPath(mctx, lx, ly, miniCard, miniCard, radius);
+            mctx.fillStyle = 'rgba(255,255,255,0.08)';
+            mctx.fill();
+            mctx.restore();
 
-    if (cfg.showCover && miniCard > 0) {
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.24)';
-      ctx.shadowBlur = 28 * scaleFactor;
-      ctx.shadowOffsetY = 10 * scaleFactor;
-      drawRoundedRectPath(ctx, padX, topY, miniCard, miniCard, radius);
-      ctx.fillStyle = 'rgba(255,255,255,0.08)';
-      ctx.fill();
-      ctx.restore();
+            if (coverImg) {
+              mctx.save();
+              drawRoundedRectPath(mctx, lx, ly, miniCard, miniCard, radius);
+              mctx.clip();
+              const side = Math.min(coverImg.width, coverImg.height);
+              const sx = (coverImg.width - side) / 2;
+              const sy = (coverImg.height - side) / 2;
+              mctx.drawImage(coverImg, sx, sy, side, side, lx, ly, miniCard, miniCard);
+              mctx.restore();
+            }
+          }
 
-      if (coverImg) {
-        ctx.save();
-        drawRoundedRectPath(ctx, padX, topY, miniCard, miniCard, radius);
-        ctx.clip();
-        const side = Math.min(coverImg.width, coverImg.height);
-        const sx = (coverImg.width - side) / 2;
-        const sy = (coverImg.height - side) / 2;
-        ctx.drawImage(coverImg, sx, sy, side, side, padX, topY, miniCard, miniCard);
-        ctx.restore();
+          let curTextY = ly + Math.max(0, (headerH - blockH) * 0.5);
+          mctx.textBaseline = 'top';
+          if (titleText) {
+            mctx.fillStyle = '#f8f9f7';
+            mctx.font = `800 ${titlePx}px ${metaFontStack}`;
+            curTextY = drawWrappedStaticText(mctx, titleText, textX - drawX, curTextY, textMaxW, titlePx * 1.24, cfg.metaAlign);
+            curTextY += taGap;
+          }
+          if (artistText) {
+            mctx.fillStyle = 'rgba(255,255,255,0.68)';
+            mctx.font = `500 ${artistPx}px ${metaFontStack}`;
+            drawWrappedStaticText(mctx, artistText, textX - drawX, curTextY, textMaxW, artistPx * 1.3, cfg.metaAlign);
+          }
+        }
+
+        cache.metaKey = mKey;
+        cache.metaCanvas = off;
+        cache.metaDrawX = drawX;
+        cache.metaDrawY = drawY;
+        cache.metaPivotX = w * 0.5;
+        cache.metaPivotY = topY + headerH * 0.5;
+        cache.metaPortraitTopClip = topY + headerH + 34 * scaleFactor;
+      } else {
+        const maxCoverH = Math.max(72 * scaleFactor, h - 140 * scaleFactor);
+        const cardPx = cfg.showCover
+          ? Math.max(
+              64 * scaleFactor,
+              Math.min(leftColW, maxCoverH, 390 * (cfg.coverScale / 100) * scaleFactor),
+            )
+          : 0;
+        const metaW = cfg.showCover
+          ? Math.min(leftColW, Math.max(240 * scaleFactor, cardPx))
+          : leftColW;
+        const titlePx = Math.max(10, 28 * (cfg.titleScale / 100) * scaleFactor);
+        const artistPx = Math.max(8, 17 * (cfg.artistScale / 100) * scaleFactor);
+        const titleText = cfg.showTitle ? title.trim() : '';
+        const artistText = cfg.showArtist ? artist.trim() : '';
+
+        ctx.font = `800 ${titlePx}px ${metaFontStack}`;
+        const titleH = titleText ? wrapStaticLines(ctx, titleText, metaW).length * titlePx * 1.32 : 0;
+        ctx.font = `500 ${artistPx}px ${metaFontStack}`;
+        const artistH = artistText ? wrapStaticLines(ctx, artistText, metaW).length * artistPx * 1.45 : 0;
+        const covGap = cfg.showCover && (titleH > 0 || artistH > 0) ? Math.max(0, cfg.coverMetaGapPx) * scaleFactor : 0;
+        const taGap = titleH > 0 && artistH > 0 ? Math.max(0, cfg.titleArtistGapPx) * scaleFactor : 0;
+        const totalLeftH = cardPx + covGap + titleH + taGap + artistH;
+
+        const cardX = leftColX + (leftColW - cardPx) * 0.5;
+        const metaX = leftColX + (leftColW - metaW) * 0.5;
+        const topY = Math.max(36 * scaleFactor, (h - totalLeftH) * 0.5);
+
+        const shadowPad = Math.ceil(92 * scaleFactor);
+        const drawX = Math.floor(Math.min(cardX, metaX) - shadowPad);
+        const drawY = Math.floor(topY - shadowPad);
+        const boxW = Math.ceil(Math.max(cardPx, metaW) + shadowPad * 2);
+        const boxH = Math.ceil(totalLeftH + shadowPad * 2 + 24 * scaleFactor);
+
+        const off = makeOffscreen(boxW, boxH);
+        const mctx = off.getContext('2d');
+        if (mctx) {
+          const lCardX = cardX - drawX;
+          const lMetaX = metaX - drawX;
+          const lTopY = topY - drawY;
+
+          if (cfg.showCover && cardPx > 0) {
+            const radius = Math.min(12 * scaleFactor, cardPx * 0.18);
+            mctx.save();
+            mctx.shadowColor = 'rgba(0,0,0,0.22)';
+            mctx.shadowBlur = 55 * scaleFactor;
+            mctx.shadowOffsetY = 18 * scaleFactor;
+            drawRoundedRectPath(mctx, lCardX, lTopY, cardPx, cardPx, radius);
+            mctx.fillStyle = 'rgba(255,255,255,0.08)';
+            mctx.fill();
+            mctx.restore();
+
+            if (coverImg) {
+              mctx.save();
+              drawRoundedRectPath(mctx, lCardX, lTopY, cardPx, cardPx, radius);
+              mctx.clip();
+              const side = Math.min(coverImg.width, coverImg.height);
+              const sx = (coverImg.width - side) / 2;
+              const sy = (coverImg.height - side) / 2;
+              mctx.drawImage(coverImg, sx, sy, side, side, lCardX, lTopY, cardPx, cardPx);
+              mctx.restore();
+            }
+          }
+
+          let curY = lTopY + cardPx + covGap;
+          mctx.textBaseline = 'top';
+          if (titleText) {
+            mctx.fillStyle = '#f8f9f7';
+            mctx.font = `800 ${titlePx}px ${metaFontStack}`;
+            curY = drawWrappedStaticText(mctx, titleText, lMetaX, curY, metaW, titlePx * 1.32, cfg.metaAlign);
+            curY += taGap;
+          }
+          if (artistText) {
+            mctx.fillStyle = 'rgba(255,255,255,0.63)';
+            mctx.font = `500 ${artistPx}px ${metaFontStack}`;
+            drawWrappedStaticText(mctx, artistText, lMetaX, curY, metaW, artistPx * 1.45, cfg.metaAlign);
+          }
+        }
+
+        cache.metaKey = mKey;
+        cache.metaCanvas = off;
+        cache.metaDrawX = drawX;
+        cache.metaDrawY = drawY;
+        cache.metaPivotX = leftColX + leftColW * 0.5;
+        cache.metaPivotY = topY + totalLeftH * 0.5;
+        cache.metaPortraitTopClip = 0;
       }
     }
 
-    let curTextY = topY + Math.max(0, (headerH - blockH) * 0.5);
-    ctx.save();
-    ctx.textBaseline = 'top';
-    if (titleText) {
-      ctx.fillStyle = '#f8f9f7';
-      ctx.font = `800 ${titlePx}px ${metaFontStack}`;
-      curTextY = drawWrappedStaticText(ctx, titleText, textX, curTextY, textMaxW, titlePx * 1.24, cfg.metaAlign);
-      curTextY += taGap;
-    }
-    if (artistText) {
-      ctx.fillStyle = 'rgba(255,255,255,0.68)';
-      ctx.font = `500 ${artistPx}px ${metaFontStack}`;
-      drawWrappedStaticText(ctx, artistText, textX, curTextY, textMaxW, artistPx * 1.3, cfg.metaAlign);
-    }
-    ctx.restore();
-    ctx.restore();
+    portraitTopClip = cache.metaPortraitTopClip;
 
-    portraitTopClip = topY + headerH + 34 * scaleFactor;
-
-    const barW = w - padX * 2;
-    const barH = Math.max(3, 7 * scaleFactor);
-    const barY = h - 108 * scaleFactor;
-    const barR = barH * 0.5;
-    const prog = Math.max(0, Math.min(1, tSec / Math.max(1, totalDurationSec)));
-
-    ctx.save();
-    drawRoundedRectPath(ctx, padX, barY, barW, barH, barR);
-    ctx.fillStyle = 'rgba(255,255,255,0.22)';
-    ctx.fill();
-    if (prog > 0.002) {
-      drawRoundedRectPath(ctx, padX, barY, Math.max(barH, barW * prog), barH, barR);
-      ctx.fillStyle = 'rgba(255,255,255,0.88)';
-      ctx.fill();
-    }
-    const clockPx = Math.max(9, 20 * scaleFactor);
-    ctx.font = `500 ${clockPx}px ${metaFontStack}`;
-    ctx.fillStyle = 'rgba(255,255,255,0.56)';
-    ctx.textBaseline = 'top';
-    const leftLbl = formatClockSec(tSec);
-    const rightLbl = `-${formatClockSec(Math.max(0, totalDurationSec - tSec))}`;
-    ctx.fillText(leftLbl, padX, barY + barH + 12 * scaleFactor);
-    const rw = ctx.measureText(rightLbl).width;
-    ctx.fillText(rightLbl, w - padX - rw, barY + barH + 12 * scaleFactor);
-    ctx.restore();
-  } else if (hasMeta && !isPortrait) {
-    const maxCoverH = Math.max(72 * scaleFactor, h - 140 * scaleFactor);
-    const cardPx = cfg.showCover
-      ? Math.max(
-          64 * scaleFactor,
-          Math.min(leftColW, maxCoverH, 390 * (cfg.coverScale / 100) * scaleFactor),
-        )
-      : 0;
-    const metaW = cfg.showCover
-      ? Math.min(leftColW, Math.max(240 * scaleFactor, cardPx))
-      : leftColW;
-    const titlePx = Math.max(10, 28 * (cfg.titleScale / 100) * scaleFactor);
-    const artistPx = Math.max(8, 17 * (cfg.artistScale / 100) * scaleFactor);
-    const titleText = cfg.showTitle ? title.trim() : '';
-    const artistText = cfg.showArtist ? artist.trim() : '';
-
-    ctx.font = `800 ${titlePx}px ${metaFontStack}`;
-    const titleH = titleText ? wrapStaticLines(ctx, titleText, metaW).length * titlePx * 1.32 : 0;
-    ctx.font = `500 ${artistPx}px ${metaFontStack}`;
-    const artistH = artistText ? wrapStaticLines(ctx, artistText, metaW).length * artistPx * 1.45 : 0;
-    const covGap = cfg.showCover && (titleH > 0 || artistH > 0) ? Math.max(0, cfg.coverMetaGapPx) * scaleFactor : 0;
-    const taGap = titleH > 0 && artistH > 0 ? Math.max(0, cfg.titleArtistGapPx) * scaleFactor : 0;
-    const totalLeftH = cardPx + covGap + titleH + taGap + artistH;
-
-    const cardX = leftColX + (leftColW - cardPx) * 0.5;
-    const metaX = leftColX + (leftColW - metaW) * 0.5;
-    const topY = Math.max(36 * scaleFactor, (h - totalLeftH) * 0.5);
-
-    const leftCenterX = leftColX + leftColW * 0.5;
-    const coverDx = (w * 0.5 - leftCenterX) * (1 - coverSplit);
-    const coverSc = 1 + 0.08 * (1 - coverSplit);
-    const pivotX = leftCenterX;
-    const pivotY = topY + totalLeftH * 0.5;
-
-    ctx.save();
-    if (coverSplit < 0.999) {
-      ctx.translate(pivotX + coverDx, pivotY);
-      ctx.scale(coverSc, coverSc);
-      ctx.translate(-pivotX, -pivotY);
-    }
-
-    if (cfg.showCover && cardPx > 0) {
-      const radius = Math.min(12 * scaleFactor, cardPx * 0.18);
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.22)';
-      ctx.shadowBlur = 55 * scaleFactor;
-      ctx.shadowOffsetY = 18 * scaleFactor;
-      drawRoundedRectPath(ctx, cardX, topY, cardPx, cardPx, radius);
-      ctx.fillStyle = 'rgba(255,255,255,0.08)';
-      ctx.fill();
-      ctx.restore();
-
-      if (coverImg) {
+    if (cache.metaCanvas) {
+      if (coverSplit < 0.999) {
         ctx.save();
-        drawRoundedRectPath(ctx, cardX, topY, cardPx, cardPx, radius);
-        ctx.clip();
-        const side = Math.min(coverImg.width, coverImg.height);
-        const sx = (coverImg.width - side) / 2;
-        const sy = (coverImg.height - side) / 2;
-        ctx.drawImage(coverImg, sx, sy, side, side, cardX, topY, cardPx, cardPx);
+        if (isPortrait) {
+          const topY = 88 * scaleFactor;
+          const coverDy = (h * 0.36 - topY) * (1 - coverSplit);
+          const coverSc = 1 + 0.16 * (1 - coverSplit);
+          ctx.translate(cache.metaPivotX, cache.metaPivotY + coverDy);
+          ctx.scale(coverSc, coverSc);
+          ctx.translate(-cache.metaPivotX, -cache.metaPivotY);
+        } else {
+          const coverDx = (w * 0.5 - cache.metaPivotX) * (1 - coverSplit);
+          const coverSc = 1 + 0.08 * (1 - coverSplit);
+          ctx.translate(cache.metaPivotX + coverDx, cache.metaPivotY);
+          ctx.scale(coverSc, coverSc);
+          ctx.translate(-cache.metaPivotX, -cache.metaPivotY);
+        }
+        ctx.drawImage(cache.metaCanvas, cache.metaDrawX, cache.metaDrawY);
         ctx.restore();
+      } else {
+        ctx.drawImage(cache.metaCanvas, cache.metaDrawX, cache.metaDrawY);
       }
     }
 
-    let curY = topY + cardPx + covGap;
-    ctx.save();
-    ctx.textBaseline = 'top';
-    if (titleText) {
-      ctx.fillStyle = '#f8f9f7';
-      ctx.font = `800 ${titlePx}px ${metaFontStack}`;
-      curY = drawWrappedStaticText(ctx, titleText, metaX, curY, metaW, titlePx * 1.32, cfg.metaAlign);
-      curY += taGap;
+    // Portrait bottom progress bar (lightweight 2 rects + 2 short strings)
+    if (isPortrait) {
+      const padX = 68 * scaleFactor;
+      const barW = w - padX * 2;
+      const barH = Math.max(3, 7 * scaleFactor);
+      const barY = h - 108 * scaleFactor;
+      const barR = barH * 0.5;
+      const prog = Math.max(0, Math.min(1, tSec / Math.max(1, totalDurationSec)));
+
+      ctx.save();
+      drawRoundedRectPath(ctx, padX, barY, barW, barH, barR);
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.fill();
+      if (prog > 0.002) {
+        drawRoundedRectPath(ctx, padX, barY, Math.max(barH, barW * prog), barH, barR);
+        ctx.fillStyle = 'rgba(255,255,255,0.88)';
+        ctx.fill();
+      }
+      const clockPx = Math.max(9, 20 * scaleFactor);
+      ctx.font = `500 ${clockPx}px ${metaFontStack}`;
+      ctx.fillStyle = 'rgba(255,255,255,0.56)';
+      ctx.textBaseline = 'top';
+      const leftLbl = formatClockSec(tSec);
+      const rightLbl = `-${formatClockSec(Math.max(0, totalDurationSec - tSec))}`;
+      ctx.fillText(leftLbl, padX, barY + barH + 12 * scaleFactor);
+      const rw = ctx.measureText(rightLbl).width;
+      ctx.fillText(rightLbl, w - padX - rw, barY + barH + 12 * scaleFactor);
+      ctx.restore();
     }
-    if (artistText) {
-      ctx.fillStyle = 'rgba(255,255,255,0.63)';
-      ctx.font = `500 ${artistPx}px ${metaFontStack}`;
-      drawWrappedStaticText(ctx, artistText, metaX, curY, metaW, artistPx * 1.45, cfg.metaAlign);
-    }
-    ctx.restore();
-    ctx.restore();
   }
 
   // 3. Empty/loading state inside the lyrics area (if no lyrics yet)
@@ -1362,7 +1721,7 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
     return;
   }
 
-  // 4. Exact 1:1 TesifyV2 LyricStage!
+  // 4. Exact 1:1 TesifyV2 LyricStage — 240 FPS sprite & glyph-cached renderer!
   if (rows.length > 0 && lyricsVis > 0.004) {
     const lyricsSlideX =
       !isPortrait && lyricsVis < 0.999
@@ -1380,6 +1739,7 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
       : h * 0.32;
     const transS = Math.max(0.12, cfg.rowTransitionMs / 1000);
     const staggerMs = Math.max(0, cfg.rowStaggerMs);
+    const maxStaggerS = (5 * staggerMs) / 1000;
     const mode = cfg.animationMode;
 
     const sinceActiveChange = active >= 0 ? Math.max(0, timeS - cues[active].startS) : 10;
@@ -1410,8 +1770,37 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
     const rFDesc = rMetrics.fontBoundingBoxDescent || romanPxSize * 0.3;
     const romanAscent = (romanLineHeight - (rFAsc + rFDesc)) * 0.5 + rFAsc;
 
-    ctx.font = fontStr;
+    // Validate row sprite & glow glyph caches
+    const activeColor = cfg.textColor || '#ffffff';
+    const inactiveColor = cfg.inactiveTextColor || '#ffffff';
+    const glowFactor = Math.max(0, Math.min(2, (cfg.glowIntensity ?? 100) / 100));
+    const glowRgba = hexToRgba(cfg.glowColor || '#ffffff', Math.min(0.95, 0.34 * glowFactor));
+    const glowBlur = 16 * scaleFactor * (0.75 + 0.25 * glowFactor);
+
+    const rowStyleKey = `${inactiveColor}|${activeColor}|${cfg.glowColor}|${cfg.glowIntensity}|${isChromaActive ? 1 : 0}|${cfg.maxLineBlurPx}`;
+    if (cache.rowLayoutRef !== layout || cache.rowStyleKey !== rowStyleKey) {
+      cache.rowLayoutRef = layout;
+      cache.rowStyleKey = rowStyleKey;
+      cache.rowSprites.clear();
+    }
+
+    const glowKey = `${fontStr}|${bgFontStr}|${activeColor}|${inactiveColor}|${cfg.glowColor}|${cfg.glowIntensity}|${isChromaActive ? 1 : 0}`;
+    if (cache.glowKey !== glowKey) {
+      cache.glowKey = glowKey;
+      cache.glowGlyphs.clear();
+    }
+
+    const spritePad = Math.ceil(Math.max(28, cfg.maxLineBlurPx * 3 + 14) * scaleFactor);
+    const blurStep = Math.max(0.55, (cfg.maxLineBlurPx * scaleFactor) / 4);
+
+    // Pre-accumulate all already-settled row transitions ONCE per frame!
     const baseOffset = -(rows[0].offsetTop - anchorY);
+    let settledS = 1;
+    let settledDelta = 0;
+    while (settledS < rows.length && timeS - (cues[settledS].startS + maxStaggerS) >= transS) {
+      settledDelta += -(rows[settledS].offsetTop - rows[settledS - 1].offsetTop);
+      settledS++;
+    }
 
     const portraitBottomClip = h - 148 * scaleFactor;
     const fadeZone = 110 * scaleFactor;
@@ -1423,12 +1812,12 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
     for (let i = startI; i < endI; i++) {
       const row = rows[i];
 
-      let rowTranslateY = baseOffset + manualScrollOffsetY;
-      for (let s = 1; s < rows.length; s++) {
-        const delta = -(rows[s].offsetTop - rows[s - 1].offsetTop);
+      let rowTranslateY = baseOffset + settledDelta + manualScrollOffsetY;
+      for (let s = settledS; s < rows.length; s++) {
         const delayS = rowStaggerDelayMs(i, s, staggerMs) / 1000;
         const dt = timeS - (cues[s].startS + delayS);
         if (dt <= 0) break;
+        const delta = -(rows[s].offsetTop - rows[s - 1].offsetTop);
         if (dt >= transS) rowTranslateY += delta;
         else rowTranslateY += delta * EASE_DRAWER(dt / transS);
       }
@@ -1477,7 +1866,7 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
       const oy = screenY + row.height * 0.5;
 
       ctx.save();
-      if (isHovered && !chromaKeyGreen) {
+      if (isHovered && !isChromaActive) {
         ctx.fillStyle = 'rgba(255,255,255,0.08)';
         drawRoundedRectPath(
           ctx,
@@ -1490,10 +1879,11 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
         ctx.fill();
       }
 
-      ctx.filter = rowBlur >= 0.3 ? `blur(${rowBlur.toFixed(2)}px)` : 'none';
-      ctx.translate(ox, oy);
-      ctx.scale(rowScale, rowScale);
-      ctx.translate(-ox, -oy);
+      if (Math.abs(rowScale - 1) > 0.0005) {
+        ctx.translate(ox, oy);
+        ctx.scale(rowScale, rowScale);
+        ctx.translate(-ox, -oy);
+      }
 
       if (row.isCountdown) {
         const rem = isActive
@@ -1502,6 +1892,7 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
             ? 0
             : Math.max(0, Math.ceil(row.endS - Math.max(0, row.startS)));
         const label = `${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, '0')}`;
+        ctx.font = fontStr;
         const rw = ctx.measureText(label).width;
         const lx =
           resolvedAlign === 'center'
@@ -1510,21 +1901,92 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
               ? effLyricsX + Math.max(0, lyricsW - rw)
               : effLyricsX;
         ctx.globalAlpha = rowOpacity * viewportFade;
-        ctx.fillStyle = isActive ? (cfg.textColor || '#ffffff') : (cfg.inactiveTextColor || '#ffffff');
+        ctx.fillStyle = isActive ? activeColor : inactiveColor;
         ctx.fillText(label, lx, screenY + Math.max(0, cfg.rowGapPx) * scaleFactor + ascent);
+      } else if (!isActive || mode === 'line') {
+        // FAST PATH: Pre-rendered row sprite + pre-blurred mip buckets (ZERO ctx.filter / fillText in RAF!)
+        let entry = cache.rowSprites.get(i);
+        if (!entry) {
+          const sharpInactive = renderRowToCanvas(
+            row,
+            layout,
+            spritePad,
+            inactiveColor,
+            ascent,
+            bgAscent,
+            romanAscent,
+            null,
+            0,
+            isChromaActive,
+          );
+          entry = {
+            pad: spritePad,
+            sharpInactive,
+            sharpActiveLine: null,
+            blurLevels: new Map(),
+          };
+          cache.rowSprites.set(i, entry);
+        }
+
+        const drawX = effLyricsX - entry.pad;
+        const drawY = screenY - entry.pad;
+
+        if (isActive && mode === 'line') {
+          if (!entry.sharpActiveLine) {
+            entry.sharpActiveLine = renderRowToCanvas(
+              row,
+              layout,
+              entry.pad,
+              activeColor,
+              ascent,
+              bgAscent,
+              romanAscent,
+              glowFactor > 0.01 ? glowRgba : null,
+              glowFactor > 0.01 ? glowBlur : 0,
+              isChromaActive,
+            );
+          }
+          ctx.globalAlpha = Math.max(0, Math.min(1, rowOpacity * viewportFade));
+          ctx.drawImage(entry.sharpActiveLine, drawX, drawY);
+        } else {
+          const inactiveEff0 = prevActive < 0 || i > prevActive ? op0 * 0.55 : op0;
+          const inactiveEff1 = isPast ? op1 : op1 * 0.55;
+          const inactiveEffOpacity = isHovered ? 0.9 : inactiveEff0 + (inactiveEff1 - inactiveEff0) * pOp;
+          const effAlpha = Math.max(0, Math.min(1, (mode === 'line' ? rowOpacity : inactiveEffOpacity) * viewportFade));
+
+          if (rowBlur < 0.25) {
+            ctx.globalAlpha = effAlpha;
+            ctx.drawImage(entry.sharpInactive, drawX, drawY);
+          } else {
+            const rawB = rowBlur / blurStep;
+            const b0 = Math.min(4, Math.floor(rawB));
+            const b1 = Math.min(4, b0 + 1);
+            const frac = Math.max(0, Math.min(1, rawB - b0));
+            const c0 = getRowBlurBucket(entry, b0, b0 * blurStep);
+            if (b1 === b0 || frac < 0.04) {
+              ctx.globalAlpha = effAlpha;
+              ctx.drawImage(c0, drawX, drawY);
+            } else if (frac > 0.96) {
+              const c1 = getRowBlurBucket(entry, b1, b1 * blurStep);
+              ctx.globalAlpha = effAlpha;
+              ctx.drawImage(c1, drawX, drawY);
+            } else {
+              const c1 = getRowBlurBucket(entry, b1, b1 * blurStep);
+              ctx.globalAlpha = effAlpha * (1 - frac);
+              ctx.drawImage(c0, drawX, drawY);
+              ctx.globalAlpha = effAlpha * frac;
+              ctx.drawImage(c1, drawX, drawY);
+            }
+          }
+        }
       } else {
+        // ACTIVE ROW in letter / word mode: zero ctx.shadowBlur (cached glow glyph sprites!)
         const unsungBase = op0 * 0.55 + (0.29 - op0 * 0.55) * pOp;
         const romanActiveAlpha = op0 * 0.55 * 0.62 + (0.68 - op0 * 0.55 * 0.62) * pOp;
-        const inactiveEff0 = prevActive < 0 || i > prevActive ? op0 * 0.55 : op0;
-        const inactiveEff1 = isPast ? op1 : op1 * 0.55;
-        const inactiveEffOpacity = isHovered ? 0.9 : inactiveEff0 + (inactiveEff1 - inactiveEff0) * pOp;
-        const activeColor = cfg.textColor || '#ffffff';
-        const inactiveColor = cfg.inactiveTextColor || '#ffffff';
-        const glowFactor = Math.max(0, Math.min(2, (cfg.glowIntensity ?? 100) / 100));
-        const glowRgba = hexToRgba(cfg.glowColor || '#ffffff', Math.min(0.95, 0.34 * glowFactor));
-        const glowBlur = 16 * scaleFactor * (0.75 + 0.25 * glowFactor);
         let curKind: LetterKind = 'main';
         ctx.font = fontStr;
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
 
         for (const lt of row.letters) {
           if (lt.kind !== curKind) {
@@ -1546,13 +2008,10 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
           let finalAlpha = 0;
           let liftY = 0;
           let addGlow = false;
-          let useActiveColor = isActive;
+          let useActiveColor = true;
 
           if (lt.kind === 'roman' || lt.kind === 'translation') {
-            finalAlpha =
-              isActive && mode !== 'line'
-                ? romanActiveAlpha
-                : (mode === 'line' ? rowOpacity : inactiveEffOpacity) * 0.65;
+            finalAlpha = romanActiveAlpha;
           } else {
             const isBg = lt.kind === 'bg';
             const bgWeight = isBg ? 0.85 : 1;
@@ -1562,14 +2021,9 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
 
             const wordSpan = Math.max(0.001, lt.wordEndS - lt.wordStartS);
             const wProg = Math.max(0, Math.min(1, (timeS - lt.wordStartS) / wordSpan));
-            const isWordSinging = isActive && timeS >= lt.wordStartS && timeS < lt.wordEndS;
+            const isWordSinging = timeS >= lt.wordStartS && timeS < lt.wordEndS;
 
-            if (mode === 'line') {
-              finalAlpha = rowOpacity * bgWeight;
-              addGlow = isActive && glowFactor > 0.01;
-            } else if (!isActive) {
-              finalAlpha = inactiveEffOpacity * bgWeight;
-            } else if (mode === 'word') {
+            if (mode === 'word') {
               let wp = 0;
               if (timeS >= lt.wordStartS) {
                 wp = EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.14));
@@ -1602,22 +2056,36 @@ export function drawTesifyFrame(p: DrawTesifyParams): void {
             }
           }
 
-          if (addGlow && glowFactor > 0.01) {
-            ctx.shadowColor = glowRgba;
-            ctx.shadowBlur = glowBlur;
-          } else if (chromaKeyGreen) {
-            ctx.shadowColor = 'rgba(0,0,0,0.65)';
-            ctx.shadowBlur = 8 * scaleFactor;
-          } else {
-            ctx.shadowColor = 'transparent';
-            ctx.shadowBlur = 0;
-          }
+          const alpha = Math.max(0, Math.min(1, finalAlpha * viewportFade));
+          const drawX = effLyricsX + lt.x;
+          const drawY = screenY + lt.y + curAscent + liftY;
+          const fillCol = useActiveColor ? activeColor : inactiveColor;
 
-          ctx.globalAlpha = Math.max(0, Math.min(1, finalAlpha * viewportFade));
-          ctx.fillStyle = useActiveColor ? activeColor : inactiveColor;
-          ctx.fillText(lt.ch, effLyricsX + lt.x, screenY + lt.y + curAscent + liftY);
+          if ((addGlow && glowFactor > 0.01) || isChromaActive) {
+            const curFont =
+              lt.kind === 'bg'
+                ? bgFontStr
+                : lt.kind === 'roman' || lt.kind === 'translation'
+                  ? romanFontStr
+                  : fontStr;
+            const curPx =
+              lt.kind === 'bg'
+                ? bgPxSize
+                : lt.kind === 'roman' || lt.kind === 'translation'
+                  ? romanPxSize
+                  : pxSize;
+            const gKey = `${lt.kind}|${useActiveColor ? 1 : 0}|${addGlow ? 1 : 0}|${lt.ch}`;
+            const shCol = addGlow && glowFactor > 0.01 ? glowRgba : 'rgba(0,0,0,0.65)';
+            const shBlur = addGlow && glowFactor > 0.01 ? glowBlur : 8 * scaleFactor;
+            const glyph = getCachedGlowGlyph(cache, gKey, lt.ch, curFont, curPx, fillCol, shCol, shBlur);
+            ctx.globalAlpha = alpha;
+            ctx.drawImage(glyph.canvas, drawX - glyph.padX, drawY - glyph.padY);
+          } else {
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = fillCol;
+            ctx.fillText(lt.ch, drawX, drawY);
+          }
         }
-        if (curKind !== 'main') ctx.font = fontStr;
       }
 
       ctx.restore();

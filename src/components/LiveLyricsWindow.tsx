@@ -39,10 +39,12 @@ import { SegmentedControl } from './SegmentedControl';
 import {
   buildOrbitTextureFromImage,
   buildTesifyLayout,
+  createTesifyRenderCache,
   drawTesifyFrame,
   formatClockSec,
   type LayoutCache,
   type RowHitBox,
+  type TesifyRenderCache,
 } from '../utils/tesifyEngine';
 
 type LiveAnimChoice = 'auto' | 'letter' | 'line';
@@ -241,6 +243,7 @@ export function LiveLyricsWindow() {
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [lyricsError, setLyricsError] = useState<string | null>(null);
   const [uiPosSec, setUiPosSec] = useState(0);
+  const [liveFps, setLiveFps] = useState(0);
 
   // Fonts, Presets, Background media, Translation
   const [customFonts, setCustomFonts] = useState<CustomFontInfo[]>([]);
@@ -268,10 +271,14 @@ export function LiveLyricsWindow() {
   // Canvas & layout refs
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const renderCacheRef = useRef<TesifyRenderCache>(createTesifyRenderCache());
   const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 960, h: 640 });
   const layoutRef = useRef<LayoutCache | null>(null);
   const hitBoxesRef = useRef<RowHitBox[]>([]);
   const hoveredRowRef = useRef<number | null>(null);
+  const chromeVisibleRef = useRef(true);
+  chromeVisibleRef.current = chromeVisible || settingsOpen;
 
   const coverImgRef = useRef<HTMLImageElement | null>(null);
   const orbitTexRef = useRef<HTMLCanvasElement | null>(null);
@@ -383,14 +390,18 @@ export function LiveLyricsWindow() {
     };
   }, []);
 
-  // Track viewport size for crisp HiDPI fullscreen Canvas
+  // Track viewport size for crisp native HiDPI fullscreen Canvas (capped at 2560px long side for 240 FPS!)
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return;
     const syncSize = () => {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const w = Math.max(320, Math.round(el.clientWidth * dpr));
-      const h = Math.max(240, Math.round(el.clientHeight * dpr));
+      const rawDpr = window.devicePixelRatio || 1;
+      const cw = Math.max(320, el.clientWidth);
+      const ch = Math.max(240, el.clientHeight);
+      const maxDprByRes = 2560 / Math.max(cw, ch);
+      const dpr = Math.max(1, Math.min(rawDpr, 1.5, maxDprByRes));
+      const w = Math.max(320, Math.round(cw * dpr));
+      const h = Math.max(240, Math.round(ch * dpr));
       setCanvasSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
     };
     syncSize();
@@ -682,12 +693,23 @@ export function LiveLyricsWindow() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.showTranslation, config.translationLang, lyricsSource]);
 
+  // Initialize low-latency 2D context once (alpha:false + desynchronized:true -> native 144/240 FPS!)
+  const getCanvasCtx = useCallback((): CanvasRenderingContext2D | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    if (!ctxRef.current) {
+      ctxRef.current =
+        canvas.getContext('2d', { alpha: false, desynchronized: true }) ??
+        canvas.getContext('2d');
+    }
+    return ctxRef.current;
+  }, []);
+
   // Precompute exact 1:1 TesifyV2 layout when viewport, lyrics, or style changes
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const ctx = getCanvasCtx();
+    if (!canvas || !ctx) return;
 
     if (canvas.width !== canvasSize.w || canvas.height !== canvasSize.h) {
       canvas.width = canvasSize.w;
@@ -701,14 +723,17 @@ export function LiveLyricsWindow() {
       displayLines,
       effectiveConfig,
     );
-  }, [canvasSize.w, canvasSize.h, displayLines, effectiveConfig, fontRev]);
+  }, [canvasSize.w, canvasSize.h, displayLines, effectiveConfig, fontRev, getCanvasCtx]);
 
-  // 60fps 1:1 TesifyV2 Canvas render loop
+  // Native monitor-rate (60/144/240 FPS) 1:1 TesifyV2 Canvas render loop with zero React overhead when idle
   useEffect(() => {
     let raf = 0;
     let lastUiSync = 0;
+    let fpsFrames = 0;
+    let fpsWindowStart = performance.now();
 
     const tick = (now: number) => {
+      fpsFrames++;
       const a = anchorRef.current;
       let posMs = a.posMs;
       if (a.isPlaying) {
@@ -726,60 +751,70 @@ export function LiveLyricsWindow() {
         manualScrollCurRef.current = manualScrollTargetRef.current;
       }
 
-      if (now - lastUiSync > 120) {
-        lastUiSync = now;
-        setUiPosSec(tSec);
+      // Only trigger React state updates when overlay chrome is actually visible!
+      if (chromeVisibleRef.current) {
+        if (now - lastUiSync > 180) {
+          lastUiSync = now;
+          setUiPosSec(tSec);
+        }
+        const fpsElapsed = now - fpsWindowStart;
+        if (fpsElapsed >= 500) {
+          setLiveFps(Math.round((fpsFrames * 1000) / fpsElapsed));
+          fpsFrames = 0;
+          fpsWindowStart = now;
+        }
+      } else if (now - fpsWindowStart >= 1000) {
+        fpsFrames = 0;
+        fpsWindowStart = now;
       }
 
-      const canvas = canvasRef.current;
+      const ctx = getCanvasCtx();
       const layout = layoutRef.current;
-      if (canvas && layout) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          const m = mediaRef.current;
-          const isActiveMedia = Boolean(m?.active);
-          const loading = lyricsLoadingRef.current;
-          const errMsg = lyricsErrorRef.current;
+      if (ctx && layout) {
+        const m = mediaRef.current;
+        const isActiveMedia = Boolean(m?.active);
+        const loading = lyricsLoadingRef.current;
+        const errMsg = lyricsErrorRef.current;
 
-          let emptyMessage: { title: string; subtitle?: string } | null = null;
-          if (!isActiveMedia) {
-            emptyMessage = {
-              title: 'Ждём воспроизведение Spotify',
-              subtitle: 'Включите любой трек на ПК — текст и обложка появятся автоматически',
-            };
-          } else if (loading) {
-            emptyMessage = {
-              title: 'Поиск синхронизированного текста...',
-              subtitle: `${m?.artist || ''} — ${m?.title || ''}`.replace(/^ — | — $/g, ''),
-            };
-          } else if (layout.rows.length === 0) {
-            emptyMessage = {
-              title: errMsg || 'Текст для этого трека не найден',
-              subtitle: `${m?.artist || ''} — ${m?.title || ''}`.replace(/^ — | — $/g, ''),
-            };
-          }
-
-          drawTesifyFrame({
-            ctx,
-            layout,
-            cfg: effectiveConfigRef.current,
-            tSec,
-            totalDurationSec:
-              m && m.durationMs > 0 ? m.durationMs / 1000 : 180,
-            title: isActiveMedia ? m?.title || '' : 'Spotify Live',
-            artist: isActiveMedia ? m?.artist || '' : 'Ожидание трека',
-            coverImg: coverImgRef.current,
-            orbitTex: orbitTexRef.current,
-            bgImg: bgImgRef.current,
-            bgVideo: bgVideoRef.current,
-            isPlaying: Boolean(m?.isPlaying),
-            chromaKeyGreen: true,
-            manualScrollOffsetY: manualScrollCurRef.current,
-            hoveredRowIdx: hoveredRowRef.current,
-            outHitBoxes: hitBoxesRef.current,
-            emptyMessage,
-          });
+        let emptyMessage: { title: string; subtitle?: string } | null = null;
+        if (!isActiveMedia) {
+          emptyMessage = {
+            title: 'Ждём воспроизведение Spotify',
+            subtitle: 'Включите любой трек на ПК — текст и обложка появятся автоматически',
+          };
+        } else if (loading) {
+          emptyMessage = {
+            title: 'Поиск синхронизированного текста...',
+            subtitle: `${m?.artist || ''} — ${m?.title || ''}`.replace(/^ — | — $/g, ''),
+          };
+        } else if (layout.rows.length === 0) {
+          emptyMessage = {
+            title: errMsg || 'Текст для этого трека не найден',
+            subtitle: `${m?.artist || ''} — ${m?.title || ''}`.replace(/^ — | — $/g, ''),
+          };
         }
+
+        drawTesifyFrame({
+          ctx,
+          layout,
+          cfg: effectiveConfigRef.current,
+          tSec,
+          totalDurationSec:
+            m && m.durationMs > 0 ? m.durationMs / 1000 : 180,
+          title: isActiveMedia ? m?.title || '' : 'Spotify Live',
+          artist: isActiveMedia ? m?.artist || '' : 'Ожидание трека',
+          coverImg: coverImgRef.current,
+          orbitTex: orbitTexRef.current,
+          bgImg: bgImgRef.current,
+          bgVideo: bgVideoRef.current,
+          isPlaying: Boolean(m?.isPlaying),
+          chromaKeyGreen: true,
+          manualScrollOffsetY: manualScrollCurRef.current,
+          hoveredRowIdx: hoveredRowRef.current,
+          outHitBoxes: hitBoxesRef.current,
+          emptyMessage,
+          cache: renderCacheRef.current,
+        });
       }
 
       raf = requestAnimationFrame(tick);
@@ -787,7 +822,7 @@ export function LiveLyricsWindow() {
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [getCanvasCtx]);
 
   // Seek Spotify to exact ms
   const handleSeekMs = useCallback(async (targetMs: number) => {
@@ -989,6 +1024,11 @@ export function LiveLyricsWindow() {
             <span className="live-sync-pill" data-tauri-drag-region>
               {effectiveAnimMode === 'letter' ? 'Побуквенно' : 'Построчно'}
               {animChoice === 'auto' ? ' · Авто' : ''}
+            </span>
+          )}
+          {liveFps > 0 && (
+            <span className="live-sync-pill" data-tauri-drag-region>
+              {liveFps} fps
             </span>
           )}
         </div>
