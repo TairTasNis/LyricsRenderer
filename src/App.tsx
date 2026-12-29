@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
-import { Clock, FileText, Music2, Upload, X } from 'lucide-react';
+import { FileText, History, Music2, Upload, X } from 'lucide-react';
 import { SearchBar, type SearchParams } from './components/SearchBar';
 import { SourcesAccordion } from './components/SourcesAccordion';
 import { LyricsViewerCard } from './components/LyricsViewerCard';
@@ -44,6 +44,7 @@ export default function App() {
 
   // Recent track history persisted in %LOCALAPPDATA%/LyricsViewer/history.json
   const [history, setHistory] = useState<TrackHistoryEntry[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   // Global batch render queue (persists across tracks in the session)
   const [batchJobs, setBatchJobs] = useState<BatchRenderJob[]>([]);
@@ -196,6 +197,7 @@ export default function App() {
   };
 
   const handleOpenHistoryEntry = (entry: TrackHistoryEntry) => {
+    setHistoryOpen(false);
     setDirectSession({
       source: entry.sourceSnapshot,
       title: entry.title,
@@ -255,7 +257,9 @@ export default function App() {
 
   const handleInputPresenceChange = useCallback((hasText: boolean) => {
     setHasTyped(hasText);
-    if (!hasText) {
+    if (hasText) {
+      setHistoryOpen(false);
+    } else {
       setSourcesOpen(false);
       setError(null);
       setData(null);
@@ -380,62 +384,81 @@ export default function App() {
         {!hasResultsStage && (
           <div className="home-extras">
             <div className="home-quick-actions">
-              <button type="button" className="pill-btn home-local-btn" onClick={handleOpenLocalFiles}>
-                <Upload size={13} />
-                <span>Открыть свои файлы (.lrc / .ttml + аудио)</span>
+              <button
+                type="button"
+                className="home-circle-btn"
+                onClick={handleOpenLocalFiles}
+                title="Открыть свои файлы (.lrc / .ttml + аудио)"
+                aria-label="Открыть свои файлы"
+              >
+                <Upload size={15} />
+              </button>
+
+              <button
+                type="button"
+                className={`home-circle-btn ${historyOpen ? 'active' : ''}`}
+                onClick={() => setHistoryOpen((v) => !v)}
+                title="Недавние треки"
+                aria-label="Недавние треки"
+                aria-expanded={historyOpen}
+              >
+                <History size={15} />
               </button>
             </div>
 
-            {history.length > 0 && (
-              <div className="history-strip">
-                <div className="history-head">
-                  <Clock size={12} />
-                  <span>Недавние треки</span>
-                </div>
-                <div className="history-grid">
-                  {history.slice(0, 6).map((item) => (
-                    <div
-                      key={item.id}
-                      className="history-chip"
-                      onClick={() => handleOpenHistoryEntry(item)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          handleOpenHistoryEntry(item);
-                        }
-                      }}
-                    >
-                      <div className="history-chip-icon">
-                        {item.sourceSnapshot?.origin === 'Local' ? (
-                          <FileText size={13} />
-                        ) : (
-                          <Music2 size={13} />
-                        )}
-                      </div>
-                      <div className="history-chip-text">
-                        <span className="history-chip-title">{item.title}</span>
-                        <span className="history-chip-sub">
-                          {item.artist || item.sourceName}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="history-chip-del"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteHistory(item.id);
-                        }}
-                        aria-label="Удалить из истории"
-                      >
-                        <X size={12} />
-                      </button>
+            <div className={`history-collapse ${historyOpen ? 'open' : ''}`} aria-hidden={!historyOpen}>
+              <div className="history-collapse-inner">
+                <div className="history-dropdown">
+                  {history.length === 0 ? (
+                    <div className="history-empty">Пока нет недавних треков</div>
+                  ) : (
+                    <div className="history-list">
+                      {history.map((item) => (
+                        <div
+                          key={item.id}
+                          className="history-row"
+                          onClick={() => handleOpenHistoryEntry(item)}
+                          role="button"
+                          tabIndex={historyOpen ? 0 : -1}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleOpenHistoryEntry(item);
+                            }
+                          }}
+                        >
+                          <div className="history-chip-icon">
+                            {item.sourceSnapshot?.origin === 'Local' ? (
+                              <FileText size={13} />
+                            ) : (
+                              <Music2 size={13} />
+                            )}
+                          </div>
+                          <div className="history-chip-text">
+                            <span className="history-chip-title">{item.title}</span>
+                            <span className="history-chip-sub">
+                              {item.artist || item.sourceName}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="history-chip-del"
+                            tabIndex={historyOpen ? 0 : -1}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteHistory(item.id);
+                            }}
+                            aria-label="Удалить из истории"
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      ))}
                     </div>
-                  ))}
+                  )}
                 </div>
               </div>
-            )}
+            </div>
           </div>
         )}
 
