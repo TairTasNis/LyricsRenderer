@@ -2,7 +2,10 @@ mod ilve;
 pub mod fonts;
 pub mod link_resolver;
 pub mod lyrics;
+pub mod media_io;
 pub mod renderer;
+pub mod storage;
+pub mod translate;
 pub mod translit;
 pub mod ytmusic;
 
@@ -21,8 +24,20 @@ use fonts::{
 
 use link_resolver::{resolve_track_link as resolve_track_link_impl, ResolvedTrackLink};
 use lyrics::repository::search_all_lyrics;
-use lyrics::types::{LyricLine, SearchLyricsResponse};
+use lyrics::types::{LyricLine, ProviderResult, SearchLyricsResponse};
+use media_io::{
+    export_subtitles as export_subtitles_impl, import_lyrics_file as import_lyrics_file_impl,
+    load_local_audio as load_local_audio_impl, load_local_background as load_local_background_impl,
+    load_local_cover as load_local_cover_impl, LocalMediaInfo,
+};
 use renderer::{render_video_blocking, AnimationConfig};
+use storage::{
+    delete_history_entry as delete_history_entry_impl, delete_preset as delete_preset_impl,
+    list_history as list_history_impl, list_presets as list_presets_impl,
+    save_preset as save_preset_impl, upsert_history_entry as upsert_history_entry_impl,
+    StylePreset, TrackHistoryEntry,
+};
+use translate::translate_lyrics_lines;
 use ytmusic::{
     load_youtube_music_audio_with_hints, search_audio_candidates, AudioSearchCandidate,
     AudioTrackInfo, LocalMediaServer,
@@ -228,6 +243,99 @@ fn cancel_render(state: State<'_, AppState>) {
     state.cancel_render.store(true, Ordering::Relaxed);
 }
 
+#[tauri::command]
+async fn load_local_audio(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<AudioTrackInfo, String> {
+    load_local_audio_impl(&state.media_server, &source_path).await
+}
+
+#[tauri::command]
+async fn load_local_cover(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<LocalMediaInfo, String> {
+    load_local_cover_impl(&state.media_server, &source_path).await
+}
+
+#[tauri::command]
+async fn load_local_background(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<LocalMediaInfo, String> {
+    load_local_background_impl(&state.media_server, &source_path).await
+}
+
+#[tauri::command]
+async fn import_lyrics_file(source_path: String) -> Result<ProviderResult, String> {
+    import_lyrics_file_impl(&source_path).await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn export_subtitles(
+    lines: Vec<LyricLine>,
+    format: String,
+    output_path: String,
+    offset_ms: Option<i64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    title: Option<String>,
+    font_family: Option<String>,
+) -> Result<String, String> {
+    export_subtitles_impl(
+        &lines,
+        &format,
+        &output_path,
+        offset_ms.unwrap_or(0),
+        width.unwrap_or(1920),
+        height.unwrap_or(1080),
+        title.as_deref().unwrap_or(""),
+        font_family.as_deref().unwrap_or("Manrope"),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn translate_lyrics(lines: Vec<String>, target_lang: String) -> Result<Vec<String>, String> {
+    translate_lyrics_lines(lines, &target_lang).await
+}
+
+#[tauri::command]
+async fn list_presets() -> Result<Vec<StylePreset>, String> {
+    Ok(list_presets_impl().await)
+}
+
+#[tauri::command]
+async fn save_preset(
+    name: String,
+    config: serde_json::Value,
+    id: Option<String>,
+) -> Result<StylePreset, String> {
+    save_preset_impl(name, config, id).await
+}
+
+#[tauri::command]
+async fn delete_preset(id: String) -> Result<(), String> {
+    delete_preset_impl(&id).await
+}
+
+#[tauri::command]
+async fn list_history() -> Result<Vec<TrackHistoryEntry>, String> {
+    Ok(list_history_impl().await)
+}
+
+#[tauri::command]
+async fn upsert_history_entry(entry: TrackHistoryEntry) -> Result<Vec<TrackHistoryEntry>, String> {
+    upsert_history_entry_impl(entry).await
+}
+
+#[tauri::command]
+async fn delete_history_entry(id: String) -> Result<Vec<TrackHistoryEntry>, String> {
+    delete_history_entry_impl(&id).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(all(windows, ilve_locked))]
@@ -257,6 +365,18 @@ pub fn run() {
             get_default_output_path,
             render_lyrics_video,
             cancel_render,
+            load_local_audio,
+            load_local_cover,
+            load_local_background,
+            import_lyrics_file,
+            export_subtitles,
+            translate_lyrics,
+            list_presets,
+            save_preset,
+            delete_preset,
+            list_history,
+            upsert_history_entry,
+            delete_history_entry,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -118,6 +118,8 @@ impl LocalMediaServer {
                         format!("audio:{id}")
                     } else if let Some(id) = path_only.strip_prefix("/cover/") {
                         format!("cover:{id}")
+                    } else if let Some(id) = path_only.strip_prefix("/bg/") {
+                        format!("bg:{id}")
                     } else if let Some(id) = path_only.strip_prefix("/font/") {
                         let decoded = url::form_urlencoded::parse(format!("k={id}").as_bytes())
                             .next()
@@ -161,15 +163,28 @@ impl LocalMediaServer {
                         return;
                     };
                     let total_len = meta.len();
-                    let content_type = match path.extension().and_then(|e| e.to_str()) {
+                    let ext_lower = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    let content_type = match ext_lower.as_deref() {
                         Some("mp3") => "audio/mpeg",
-                        Some("opus") | Some("webm") => "audio/webm",
+                        Some("wav") => "audio/wav",
+                        Some("flac") => "audio/flac",
+                        Some("aac") => "audio/aac",
+                        Some("opus") => "audio/webm",
+                        Some("webm") => {
+                            if key.starts_with("bg:") { "video/webm" } else { "audio/webm" }
+                        }
+                        Some("mp4") | Some("m4v") => "video/mp4",
+                        Some("mov") => "video/quicktime",
+                        Some("mkv") => "video/x-matroska",
                         Some("ogg") => "audio/ogg",
                         Some("jpg") | Some("jpeg") => "image/jpeg",
                         Some("png") => "image/png",
                         Some("webp") => "image/webp",
-                        Some("ttf") | Some("TTF") => "font/ttf",
-                        Some("otf") | Some("OTF") => "font/otf",
+                        Some("ttf") => "font/ttf",
+                        Some("otf") => "font/otf",
                         Some("woff2") => "font/woff2",
                         _ => "audio/mp4",
                     };
@@ -249,6 +264,12 @@ impl LocalMediaServer {
         let mut guard = self.files.write().await;
         guard.insert(format!("cover:{id}"), path);
         format!("http://127.0.0.1:{}/cover/{}", self.port, id)
+    }
+
+    pub async fn register_bg(&self, id: &str, path: PathBuf) -> String {
+        let mut guard = self.files.write().await;
+        guard.insert(format!("bg:{id}"), path);
+        format!("http://127.0.0.1:{}/bg/{}", self.port, id)
     }
 
     pub async fn register_font(&self, id: &str, path: PathBuf) -> String {

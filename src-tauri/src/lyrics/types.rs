@@ -52,6 +52,8 @@ pub struct LyricLine {
     pub alignment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub romanization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

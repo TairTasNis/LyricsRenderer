@@ -5,19 +5,28 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { openPath, revealItemInDir } from '@tauri-apps/plugin-opener';
 import {
   ArrowLeft,
+  Bookmark,
   Check,
+  Download,
+  FileText,
   Film,
   FolderOpen,
+  Image as ImageIcon,
+  Languages,
+  Layers,
   Loader2,
   Music2,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Square,
   Trash2,
+  Upload,
   Volume2,
   VolumeX,
   X,
@@ -27,17 +36,24 @@ import {
   type AnimationConfig,
   type AudioSearchCandidate,
   type AudioTrackInfo,
+  type BackgroundType,
+  type BatchRenderJob,
   type CustomFontInfo,
+  type LocalMediaInfo,
   type LyricLine,
   type LyricsAlign,
   type LyricsAnimationMode,
   type ProviderResult,
   type RenderProgressEvent,
   type ResolvedTrackLink,
+  type StylePreset,
 } from '../types';
 import { buildTranscription } from '../utils/translit';
+import { LyricsEditorModal } from './LyricsEditorModal';
+import { RenderQueuePanel } from './RenderQueuePanel';
 import { SegmentedControl } from './SegmentedControl';
 import { SmoothWidth } from './SmoothWidth';
+import { TimelineABBar } from './TimelineABBar';
 
 interface LyricsStudioProps {
   source: ProviderResult;
@@ -46,7 +62,122 @@ interface LyricsStudioProps {
   durationSec: number | null;
   preferredVideoId?: string | null;
   preferredCoverUrl?: string | null;
+  initialConfig?: Partial<AnimationConfig> | null;
+  initialAudioInfo?: AudioTrackInfo | null;
+  batchJobs: BatchRenderJob[];
+  batchRunning: boolean;
+  onAddBatchJob: (job: BatchRenderJob) => void;
+  onStartBatch: () => void;
+  onCancelBatch: () => void;
+  onRemoveBatchJob: (id: string) => void;
+  onClearDoneBatch: () => void;
+  onSaveHistory?: (snapshot: {
+    source: ProviderResult;
+    title: string;
+    artist: string;
+    durationSec: number | null;
+    coverUrl: string | null;
+    preferredVideoId: string | null;
+    config: AnimationConfig;
+  }) => void;
   onBack: () => void;
+}
+
+const BUILTIN_PRESETS: StylePreset[] = [
+  {
+    id: 'builtin_tesify',
+    name: 'TesifyV2 (Стандарт)',
+    config: { ...DEFAULT_ANIMATION_CONFIG },
+    createdAtMs: 0,
+    builtin: true,
+  },
+  {
+    id: 'builtin_reels',
+    name: 'Reels / Shorts 9:16',
+    config: {
+      ...DEFAULT_ANIMATION_CONFIG,
+      width: 1080,
+      height: 1920,
+      fps: 60,
+      textScale: 105,
+      introOutroSplit: true,
+      bgType: 'orbits',
+      transparentBackground: false,
+    },
+    createdAtMs: 0,
+    builtin: true,
+  },
+  {
+    id: 'builtin_4k',
+    name: 'YouTube 4K 60fps',
+    config: {
+      ...DEFAULT_ANIMATION_CONFIG,
+      width: 3840,
+      height: 2160,
+      fps: 60,
+      introOutroSplit: true,
+      bgType: 'orbits',
+      transparentBackground: false,
+    },
+    createdAtMs: 0,
+    builtin: true,
+  },
+  {
+    id: 'builtin_alpha',
+    name: 'Alpha для монтажа (MOV)',
+    config: {
+      ...DEFAULT_ANIMATION_CONFIG,
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bgType: 'transparent',
+      transparentBackground: true,
+      showCover: false,
+      showTitle: false,
+      showArtist: false,
+      textAlign: 'center',
+      textScale: 120,
+    },
+    createdAtMs: 0,
+    builtin: true,
+  },
+];
+
+const TRANSLATION_LANGS: Array<{ code: string; label: string }> = [
+  { code: 'ru', label: 'Русский' },
+  { code: 'en', label: 'English' },
+  { code: 'uk', label: 'Українська' },
+  { code: 'kk', label: 'Қазақша' },
+  { code: 'es', label: 'Español' },
+  { code: 'de', label: 'Deutsch' },
+  { code: 'fr', label: 'Français' },
+  { code: 'ja', label: '日本語' },
+  { code: 'ko', label: '한국어' },
+];
+
+const BG_TYPE_OPTIONS: Array<{ value: BackgroundType; label: string }> = [
+  { value: 'orbits', label: 'Орбиты' },
+  { value: 'solid', label: 'Цвет' },
+  { value: 'gradient', label: 'Градиент' },
+  { value: 'image', label: 'Фото/Видео' },
+  { value: 'transparent', label: 'Alpha' },
+];
+
+function hexToRgba(hex: string, alpha: number): string {
+  const s = hex.trim().replace(/^#/, '');
+  let r = 255;
+  let g = 255;
+  let b = 255;
+  if (s.length === 6) {
+    r = parseInt(s.slice(0, 2), 16) || 255;
+    g = parseInt(s.slice(2, 4), 16) || 255;
+    b = parseInt(s.slice(4, 6), 16) || 255;
+  } else if (s.length === 3) {
+    r = (parseInt(s[0], 16) || 15) * 17;
+    g = (parseInt(s[1], 16) || 15) * 17;
+    b = (parseInt(s[2], 16) || 15) * 17;
+  }
+  return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
 }
 
 // ============================================================================
@@ -100,7 +231,7 @@ interface CueWord {
   endS: number;
 }
 
-type LetterKind = 'main' | 'bg' | 'roman';
+type LetterKind = 'main' | 'bg' | 'roman' | 'translation';
 
 interface Cue {
   startS: number;
@@ -110,6 +241,7 @@ interface Cue {
   words: CueWord[];
   bgWords: CueWord[];
   romanization: string | null;
+  translation: string | null;
   isDuetRight: boolean;
 }
 
@@ -316,6 +448,7 @@ function buildLyricCues(
   splitBgVocals: boolean,
   duetAlignment: boolean,
   showRomanization: boolean,
+  showTranslation: boolean,
   suppressInitialCountdown: boolean,
 ): Cue[] {
   const cues: Cue[] = [];
@@ -366,6 +499,7 @@ function buildLyricCues(
         words: [],
         bgWords: [],
         romanization: null,
+        translation: null,
         isDuetRight: false,
       });
     }
@@ -381,6 +515,10 @@ function buildLyricCues(
       const plain = (mainWords.length > 0 ? mainWords : bgWords).map((w) => w.text).join(' ');
       romanization = buildTranscription(plain, line.romanization);
     }
+    const translation =
+      showTranslation && line.translation && line.translation.trim()
+        ? line.translation.trim()
+        : null;
 
     cues.push({
       startS,
@@ -390,6 +528,7 @@ function buildLyricCues(
       words: mainWords,
       bgWords,
       romanization,
+      translation,
       isDuetRight,
     });
   }
@@ -576,15 +715,50 @@ export function LyricsStudio({
   durationSec,
   preferredVideoId,
   preferredCoverUrl,
+  initialConfig,
+  initialAudioInfo,
+  batchJobs,
+  batchRunning,
+  onAddBatchJob,
+  onStartBatch,
+  onCancelBatch,
+  onRemoveBatchJob,
+  onClearDoneBatch,
+  onSaveHistory,
   onBack,
 }: LyricsStudioProps) {
-  const [config, setConfig] = useState<AnimationConfig>(DEFAULT_ANIMATION_CONFIG);
+  const [config, setConfig] = useState<AnimationConfig>(() => ({
+    ...DEFAULT_ANIMATION_CONFIG,
+    ...(initialConfig ?? {}),
+  }));
   const [tab, setTab] = useState<SettingsTab>('motion');
 
-  const [audioInfo, setAudioInfo] = useState<AudioTrackInfo | null>(null);
+  // Editable lyrics state (supports editor, Tap-to-Sync, translation, and local file import)
+  const [editableLines, setEditableLines] = useState<LyricLine[]>(() => source.lines);
+  const [editorOpen, setEditorOpen] = useState(false);
+
+  // Translation state
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const translatedLangRef = useRef<string | null>(null);
+
+  // Presets state
+  const [userPresets, setUserPresets] = useState<StylePreset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('builtin_tesify');
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [presetNameDraft, setPresetNameDraft] = useState('');
+
+  // Subtitle export feedback
+  const [subExportMsg, setSubExportMsg] = useState<string | null>(null);
+
+  const [audioInfo, setAudioInfo] = useState<AudioTrackInfo | null>(initialAudioInfo ?? null);
   const [audioLoading, setAudioLoading] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const bgImgRef = useRef<HTMLImageElement | null>(null);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [bgMediaKind, setBgMediaKind] = useState<'image' | 'video'>('image');
+  const [bgMediaName, setBgMediaName] = useState<string | null>(null);
 
   // Persistent custom fonts imported by the user (.ttf / .otf saved in app data dir)
   const [customFonts, setCustomFonts] = useState<CustomFontInfo[]>([]);
@@ -612,9 +786,9 @@ export function LyricsStudio({
   const orbitTexRef = useRef<HTMLCanvasElement | null>(null);
 
   const initialSec = useMemo(() => {
-    const firstMs = source.lines[0]?.timeMs ?? 0;
+    const firstMs = editableLines[0]?.timeMs ?? 0;
     return Math.max(0, firstMs / 1000 - 0.8);
-  }, [source.lines]);
+  }, [editableLines]);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [uiSec, setUiSec] = useState(initialSec);
@@ -643,10 +817,10 @@ export function LyricsStudio({
   const totalDurationSec = useMemo(() => {
     if (audioInfo?.durationSec && audioInfo.durationSec > 0) return audioInfo.durationSec;
     if (durationSec && durationSec > 0) return durationSec;
-    const last = source.lines[source.lines.length - 1];
+    const last = editableLines[editableLines.length - 1];
     if (last) return Math.max(30, ((last.endMs ?? last.timeMs + 4000) + 2500) / 1000);
     return 180;
-  }, [audioInfo, durationSec, source.lines]);
+  }, [audioInfo, durationSec, editableLines]);
   const totalDurRef = useRef(totalDurationSec);
   totalDurRef.current = totalDurationSec;
 
@@ -688,16 +862,270 @@ export function LyricsStudio({
   };
 
   useEffect(() => {
+    if (initialAudioInfo) {
+      setAudioInfo(initialAudioInfo);
+      return;
+    }
     setAudioOverride({
       videoId: preferredVideoId ?? null,
       coverUrl: preferredCoverUrl ?? null,
     });
-    loadAudio({
-      videoId: preferredVideoId ?? null,
-      coverUrl: preferredCoverUrl ?? null,
-    });
+    if (title || artist || preferredVideoId) {
+      loadAudio({
+        videoId: preferredVideoId ?? null,
+        coverUrl: preferredCoverUrl ?? null,
+      });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [title, artist, durationSec, preferredVideoId, preferredCoverUrl]);
+
+  // Load saved user style presets on mount
+  useEffect(() => {
+    invoke<StylePreset[]>('list_presets')
+      .then((list) => setUserPresets(list))
+      .catch(() => {});
+  }, []);
+
+  // Load custom background image into ref when bgType === 'image'
+  useEffect(() => {
+    if (config.bgType !== 'image' || !config.bgMediaUrl) {
+      bgImgRef.current = null;
+      return;
+    }
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      bgImgRef.current = img;
+    };
+    img.src = config.bgMediaUrl;
+  }, [config.bgType, config.bgMediaUrl]);
+
+  // Persist current track + edited lines + config to recent history (debounced)
+  useEffect(() => {
+    if (!onSaveHistory) return;
+    const timer = setTimeout(() => {
+      onSaveHistory({
+        source: { ...source, lines: editableLines, lineCount: editableLines.length },
+        title,
+        artist,
+        durationSec: audioInfo?.durationSec ? Math.round(audioInfo.durationSec) : durationSec,
+        coverUrl: audioInfo?.coverUrl ?? preferredCoverUrl ?? null,
+        preferredVideoId: audioOverride.videoId ?? preferredVideoId ?? null,
+        config,
+      });
+    }, 900);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editableLines, config, audioInfo?.videoId, audioInfo?.coverUrl]);
+
+  // Free zero-API-key translation of all lyric lines
+  const runTranslation = async (lang: string, force = false) => {
+    if (translating) return;
+    if (!force && translatedLangRef.current === lang && editableLines.some((l) => l.translation)) {
+      return;
+    }
+    setTranslating(true);
+    setTranslateError(null);
+    try {
+      const texts = editableLines.map((l) => l.text);
+      const translated = await invoke<string[]>('translate_lyrics', {
+        lines: texts,
+        targetLang: lang,
+      });
+      translatedLangRef.current = lang;
+      setEditableLines((prev) =>
+        prev.map((line, i) => ({
+          ...line,
+          translation: translated[i]?.trim() || line.translation,
+        })),
+      );
+    } catch (err) {
+      setTranslateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  useEffect(() => {
+    if (config.showTranslation) {
+      runTranslation(config.translationLang, false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config.showTranslation, config.translationLang]);
+
+  const handleLoadLocalAudio = async () => {
+    setAudioError(null);
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [
+          {
+            name: 'Аудиофайлы',
+            extensions: ['mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg', 'opus'],
+          },
+        ],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const info = await invoke<AudioTrackInfo>('load_local_audio', { sourcePath: picked });
+      setAudioInfo((prev) => ({
+        ...info,
+        coverPath: prev?.coverPath ?? null,
+        coverUrl: prev?.coverUrl ?? null,
+      }));
+      setPickerOpen(false);
+    } catch (err) {
+      setAudioError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLoadLocalCover = async () => {
+    setAudioError(null);
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: 'Изображения', extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const info = await invoke<LocalMediaInfo>('load_local_cover', { sourcePath: picked });
+      setAudioOverride((prev) => ({ ...prev, coverUrl: info.url }));
+      setAudioInfo((prev) =>
+        prev
+          ? { ...prev, coverPath: info.filePath, coverUrl: info.url }
+          : {
+              videoId: 'local_cover',
+              title,
+              artist,
+              durationSec: totalDurationSec,
+              filePath: '',
+              streamUrl: '',
+              coverPath: info.filePath,
+              coverUrl: info.url,
+              sourceKind: 'local',
+            },
+      );
+    } catch (err) {
+      setAudioError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLoadLocalBackground = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [
+          {
+            name: 'Фото и видео для фона',
+            extensions: ['jpg', 'jpeg', 'png', 'webp', 'mp4', 'mov', 'webm', 'mkv'],
+          },
+        ],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const info = await invoke<LocalMediaInfo>('load_local_background', { sourcePath: picked });
+      const kind = info.kind === 'video' ? 'video' : 'image';
+      setBgMediaKind(kind);
+      setBgMediaName(info.fileName);
+      setConfig((prev) => ({
+        ...prev,
+        bgType: kind,
+        bgMediaPath: info.filePath,
+        bgMediaUrl: info.url,
+        transparentBackground: false,
+      }));
+    } catch (err) {
+      setRenderError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleImportLyricsFile = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: 'Файлы текста', extensions: ['lrc', 'ttml', 'xml', 'srt', 'txt'] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const imported = await invoke<ProviderResult>('import_lyrics_file', { sourcePath: picked });
+      setEditableLines(imported.lines);
+      translatedLangRef.current = null;
+    } catch (err) {
+      setRenderError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExportSubtitles = async (fmt: 'ass' | 'srt' | 'lrc') => {
+    setSubExportMsg(null);
+    try {
+      const safeName = `${artist ? `${artist} - ` : ''}${title || 'lyrics'}`
+        .replace(/[<>:"/\\|?*]+/g, '_')
+        .trim();
+      const dest = await save({
+        defaultPath: `${safeName}.${fmt}`,
+        filters: [{ name: `${fmt.toUpperCase()} субтитры`, extensions: [fmt] }],
+      });
+      if (!dest) return;
+      const saved = await invoke<string>('export_subtitles', {
+        lines: editableLines,
+        format: fmt,
+        outputPath: dest,
+        offsetMs: config.offsetMs,
+        width: config.width,
+        height: config.height,
+        title: title || '',
+        fontFamily: config.fontFamily,
+      });
+      setSubExportMsg(`Сохранено: ${saved.split(/[\\/]/).pop()}`);
+    } catch (err) {
+      setSubExportMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const allPresets = useMemo(() => [...BUILTIN_PRESETS, ...userPresets], [userPresets]);
+
+  const handleSelectPreset = (id: string) => {
+    setSelectedPresetId(id);
+    const found = allPresets.find((p) => p.id === id);
+    if (!found) return;
+    setConfig((prev) => ({
+      ...DEFAULT_ANIMATION_CONFIG,
+      ...found.config,
+      // Keep track-specific trim & offset unless preset explicitly sets them
+      offsetMs: prev.offsetMs,
+      startSec: prev.startSec,
+      endSec: prev.endSec,
+      bgMediaPath: found.config.bgMediaPath ?? prev.bgMediaPath,
+      bgMediaUrl: found.config.bgMediaUrl ?? prev.bgMediaUrl,
+    }));
+  };
+
+  const handleSavePreset = async () => {
+    const name = presetNameDraft.trim();
+    if (!name) return;
+    try {
+      const { startSec: _s, endSec: _e, offsetMs: _o, ...styleConfig } = config;
+      const saved = await invoke<StylePreset>('save_preset', {
+        name,
+        config: styleConfig,
+        id: null,
+      });
+      const updated = await invoke<StylePreset[]>('list_presets');
+      setUserPresets(updated);
+      setSelectedPresetId(saved.id);
+      setSavingPreset(false);
+      setPresetNameDraft('');
+    } catch (err) {
+      setRenderError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeletePreset = async (id: string) => {
+    try {
+      await invoke('delete_preset', { id });
+      const updated = await invoke<StylePreset[]>('list_presets');
+      setUserPresets(updated);
+      setSelectedPresetId('builtin_tesify');
+    } catch {
+      // ignore
+    }
+  };
 
   const runPickerSearch = async (q: string, src: 'youtube_music' | 'youtube') => {
     const trimmed = q.trim();
@@ -978,11 +1406,12 @@ export function LyricsStudio({
 
     const offsetS = config.offsetMs / 1000;
     const cues = buildLyricCues(
-      source.lines,
+      editableLines,
       offsetS,
       config.splitBgVocals,
       config.duetAlignment,
       config.showRomanization,
+      config.showTranslation,
       config.introOutroSplit && hasMeta,
     );
     const firstLyricCue = cues.find((c) => !c.isCountdown);
@@ -1206,10 +1635,63 @@ export function LyricsStudio({
         for (const lt of rline) flat.push({ ...lt, x: lt.x + xOff, y });
       }
 
+      // 4. Wrap optional translation sub-line
+      const wrappedTrans: LayoutLetter[][] = [];
+      if (cue.translation) {
+        let curLine: LayoutLetter[] = [];
+        let curX = 0;
+        for (const word of cue.translation.trim().split(/\s+/).filter(Boolean)) {
+          const chars = [...word];
+          let wordW = 0;
+          for (const ch of chars) wordW += Math.max(1, ctx.measureText(ch).width + romanLetterSpacing);
+          const needed = curLine.length === 0 ? wordW : romanSpaceAdv + wordW;
+          if (curLine.length > 0 && curX + needed > lyricsW) {
+            wrappedTrans.push(curLine);
+            curLine = [];
+            curX = 0;
+          }
+          if (curLine.length > 0) curX += romanSpaceAdv;
+          for (const ch of chars) {
+            const adv = Math.max(1, ctx.measureText(ch).width + romanLetterSpacing);
+            curLine.push({
+              ch,
+              x: curX,
+              y: 0,
+              letterIdx: 0,
+              wordLetterCount: 1,
+              wordStartS: cue.startS,
+              wordEndS: cue.endS,
+              kind: 'translation',
+            });
+            curX += adv;
+          }
+        }
+        if (curLine.length > 0) wrappedTrans.push(curLine);
+      }
+
+      const transLines = wrappedTrans.length;
+      const afterRomanY = romanLines > 0 ? romanTopY + romanLines * romanLineHeight : afterVocalsY;
+      const transTopY = afterRomanY + config.translationGapPx * scaleFactor;
+      for (let ri = 0; ri < transLines; ri++) {
+        const rline = wrappedTrans[ri];
+        const last = rline[rline.length - 1];
+        const rw = last ? last.x + ctx.measureText(last.ch).width : 0;
+        const xOff =
+          rowAlign === 'center'
+            ? (lyricsW - rw) * 0.5
+            : rowAlign === 'right'
+              ? Math.max(0, lyricsW - rw)
+              : 0;
+        const y = transTopY + ri * romanLineHeight;
+        for (const lt of rline) flat.push({ ...lt, x: lt.x + xOff, y });
+      }
+
       const rh =
-        romanLines > 0
-          ? romanTopY + romanLines * romanLineHeight + effPadV
-          : afterVocalsY + effPadV;
+        transLines > 0
+          ? transTopY + transLines * romanLineHeight + effPadV
+          : romanLines > 0
+            ? romanTopY + romanLines * romanLineHeight + effPadV
+            : afterVocalsY + effPadV;
 
       rows.push({
         offsetTop: cursorY,
@@ -1246,7 +1728,7 @@ export function LyricsStudio({
       rows,
     };
   }, [
-    source.lines,
+    editableLines,
     config.width,
     config.height,
     config.fontFamily,
@@ -1257,6 +1739,7 @@ export function LyricsStudio({
     config.bgVocalGapPx,
     config.bgVocalScale,
     config.romanGapPx,
+    config.translationGapPx,
     config.columnsGapScale,
     config.textAlign,
     config.showCover,
@@ -1265,6 +1748,7 @@ export function LyricsStudio({
     config.splitBgVocals,
     config.duetAlignment,
     config.showRomanization,
+    config.showTranslation,
     config.introOutroSplit,
     config.offsetMs,
     fontRev,
@@ -1334,13 +1818,14 @@ export function LyricsStudio({
             cfg.introOutroSplit && hasMeta,
           );
 
-          // 1. Background (Checkerboard for Transparent Alpha OR Exact TesifyV2 3-Orbit Cover Background)
+          // 1. Background (Transparent / Solid / Gradient / Image / Video / TesifyV2 3-Orbit)
           ctx.save();
           ctx.filter = 'none';
           ctx.globalAlpha = 1;
           ctx.globalCompositeOperation = 'source-over';
+          const effBgType: BackgroundType = cfg.transparentBackground ? 'transparent' : cfg.bgType;
 
-          if (cfg.transparentBackground) {
+          if (effBgType === 'transparent') {
             const tile = 16;
             ctx.fillStyle = '#1b1d22';
             ctx.fillRect(0, 0, w, h);
@@ -1350,6 +1835,85 @@ export function LyricsStudio({
               for (let tx = offset; tx < w; tx += tile * 2) {
                 ctx.fillRect(tx, ty, tile, tile);
               }
+            }
+          } else if (effBgType === 'solid') {
+            ctx.fillStyle = cfg.bgSolidColor || '#121212';
+            ctx.fillRect(0, 0, w, h);
+          } else if (effBgType === 'gradient') {
+            const rad = ((cfg.bgGradientAngle ?? 135) * Math.PI) / 180;
+            const dx = Math.sin(rad);
+            const dy = -Math.cos(rad);
+            const halfW = w * 0.5;
+            const halfH = h * 0.5;
+            const grad = ctx.createLinearGradient(
+              halfW - dx * halfW,
+              halfH - dy * halfH,
+              halfW + dx * halfW,
+              halfH + dy * halfH,
+            );
+            grad.addColorStop(0, cfg.bgGradientStart || '#1e293b');
+            grad.addColorStop(1, cfg.bgGradientEnd || '#0f172a');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, w, h);
+          } else if (effBgType === 'image' || effBgType === 'video') {
+            ctx.fillStyle = cfg.bgSolidColor || '#121212';
+            ctx.fillRect(0, 0, w, h);
+            const mediaEl = effBgType === 'video' ? bgVideoRef.current : bgImgRef.current;
+            let mw = 0;
+            let mh = 0;
+            if (effBgType === 'video' && mediaEl instanceof HTMLVideoElement) {
+              if (mediaEl.readyState >= 2) {
+                mw = mediaEl.videoWidth;
+                mh = mediaEl.videoHeight;
+                if (isPlayingRef.current) {
+                  if (mediaEl.paused) mediaEl.play().catch(() => {});
+                } else {
+                  if (!mediaEl.paused) mediaEl.pause();
+                  if (mediaEl.duration > 0) {
+                    const targetT = tSec % mediaEl.duration;
+                    if (Math.abs(mediaEl.currentTime - targetT) > 0.25) {
+                      try {
+                        mediaEl.currentTime = targetT;
+                      } catch {
+                        // ignore seek while loading
+                      }
+                    }
+                  }
+                }
+              }
+            } else if (mediaEl instanceof HTMLImageElement && mediaEl.complete) {
+              mw = mediaEl.naturalWidth;
+              mh = mediaEl.naturalHeight;
+            }
+            if (mediaEl && mw > 0 && mh > 0) {
+              const targetAspect = w / Math.max(1, h);
+              const srcAspect = mw / mh;
+              let sx = 0;
+              let sy = 0;
+              let sw = mw;
+              let sh = mh;
+              if (srcAspect > targetAspect) {
+                sw = mh * targetAspect;
+                sx = (mw - sw) * 0.5;
+              } else {
+                sh = mw / targetAspect;
+                sy = (mh - sh) * 0.5;
+              }
+              ctx.save();
+              const blurPx = Math.max(0, cfg.bgBlurPx) * scaleFactor;
+              if (blurPx >= 0.4) {
+                ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+                const pad = blurPx * 2.2;
+                ctx.drawImage(mediaEl, sx, sy, sw, sh, -pad, -pad, w + pad * 2, h + pad * 2);
+              } else {
+                ctx.drawImage(mediaEl, sx, sy, sw, sh, 0, 0, w, h);
+              }
+              ctx.restore();
+            }
+            const dim = Math.max(0, Math.min(0.95, cfg.bgDimOpacity ?? 0.35));
+            if (dim > 0.005) {
+              ctx.fillStyle = `rgba(0,0,0,${dim.toFixed(3)})`;
+              ctx.fillRect(0, 0, w, h);
             }
           } else if (!cfg.animatedBackground) {
             ctx.fillStyle = '#121212';
@@ -1734,7 +2298,7 @@ export function LyricsStudio({
                       ? effLyricsX + Math.max(0, lyricsW - rw)
                       : effLyricsX;
                 ctx.globalAlpha = rowOpacity * viewportFade;
-                ctx.fillStyle = '#ffffff';
+                ctx.fillStyle = isActive ? (cfg.textColor || '#ffffff') : (cfg.inactiveTextColor || '#ffffff');
                 ctx.fillText(label, lx, screenY + Math.max(0, cfg.rowGapPx) * scaleFactor + ascent);
               } else {
                 const unsungBase = op0 * 0.55 + (0.29 - op0 * 0.55) * pOp;
@@ -1742,24 +2306,40 @@ export function LyricsStudio({
                 const inactiveEff0 = prevActive < 0 || i > prevActive ? op0 * 0.55 : op0;
                 const inactiveEff1 = isPast ? op1 : op1 * 0.55;
                 const inactiveEffOpacity = inactiveEff0 + (inactiveEff1 - inactiveEff0) * pOp;
+                const activeColor = cfg.textColor || '#ffffff';
+                const inactiveColor = cfg.inactiveTextColor || '#ffffff';
+                const glowFactor = Math.max(0, Math.min(2, (cfg.glowIntensity ?? 100) / 100));
+                const glowRgba = hexToRgba(cfg.glowColor || '#ffffff', Math.min(0.95, 0.34 * glowFactor));
+                const glowBlur = 16 * scaleFactor * (0.75 + 0.25 * glowFactor);
                 let curKind: LetterKind = 'main';
                 ctx.font = fontStr;
 
                 for (const lt of row.letters) {
                   if (lt.kind !== curKind) {
-                    ctx.font = lt.kind === 'bg' ? bgFontStr : lt.kind === 'roman' ? romanFontStr : fontStr;
+                    ctx.font =
+                      lt.kind === 'bg'
+                        ? bgFontStr
+                        : lt.kind === 'roman' || lt.kind === 'translation'
+                          ? romanFontStr
+                          : fontStr;
                     curKind = lt.kind;
                   }
-                  const curAscent = lt.kind === 'bg' ? bgAscent : lt.kind === 'roman' ? romanAscent : ascent;
+                  const curAscent =
+                    lt.kind === 'bg'
+                      ? bgAscent
+                      : lt.kind === 'roman' || lt.kind === 'translation'
+                        ? romanAscent
+                        : ascent;
 
                   let finalAlpha = 0;
                   let liftY = 0;
                   let addGlow = false;
+                  let useActiveColor = isActive;
 
-                  if (lt.kind === 'roman') {
+                  if (lt.kind === 'roman' || lt.kind === 'translation') {
                     finalAlpha = isActive && mode !== 'line'
                       ? romanActiveAlpha
-                      : (mode === 'line' ? rowOpacity : inactiveEffOpacity) * 0.62;
+                      : (mode === 'line' ? rowOpacity : inactiveEffOpacity) * 0.65;
                   } else {
                     const isBg = lt.kind === 'bg';
                     const bgWeight = isBg ? 0.85 : 1;
@@ -1773,18 +2353,21 @@ export function LyricsStudio({
 
                     if (mode === 'line') {
                       finalAlpha = rowOpacity * bgWeight;
+                      addGlow = isActive && glowFactor > 0.01;
                     } else if (!isActive) {
                       finalAlpha = inactiveEffOpacity * bgWeight;
                     } else if (mode === 'word') {
+                      let wp = 0;
                       if (timeS >= lt.wordStartS) {
-                        const wp = EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.14));
+                        wp = EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.14));
                         finalAlpha = baseUnsung + (litTarget - baseUnsung) * wp;
                       } else {
                         finalAlpha = baseUnsung;
                       }
+                      useActiveColor = wp >= 0.5;
                       if (isWordSinging) {
                         liftY = -2.0 * scaleFactor * liftMult * EASE_OUT(Math.min(1, (timeS - lt.wordStartS) / 0.3));
-                        addGlow = finalAlpha > 0.42;
+                        addGlow = finalAlpha > 0.42 && glowFactor > 0.01;
                       }
                     } else {
                       const count = lt.wordLetterCount;
@@ -1792,6 +2375,7 @@ export function LyricsStudio({
                       const tLit = Math.max(0, Math.min(1, litPos - lt.letterIdx));
                       const smooth = tLit * tLit * (3 - 2 * tLit);
                       finalAlpha = baseUnsung + (litTarget - baseUnsung) * smooth;
+                      useActiveColor = smooth >= 0.5;
 
                       const slot = wordSpan / count;
                       const lStart = lt.wordStartS + lt.letterIdx * slot;
@@ -1800,21 +2384,21 @@ export function LyricsStudio({
                       if (u > 0 && u < 1) {
                         const arch = Math.max(0, Math.sin(Math.PI * Math.pow(u, 0.72)));
                         liftY = -3.2 * scaleFactor * liftMult * arch;
-                        addGlow = finalAlpha > 0.42;
+                        addGlow = finalAlpha > 0.42 && glowFactor > 0.01;
                       }
                     }
                   }
 
-                  if (addGlow) {
-                    ctx.shadowColor = 'rgba(255,255,255,0.34)';
-                    ctx.shadowBlur = 16 * scaleFactor;
+                  if (addGlow && glowFactor > 0.01) {
+                    ctx.shadowColor = glowRgba;
+                    ctx.shadowBlur = glowBlur;
                   } else {
                     ctx.shadowColor = 'transparent';
                     ctx.shadowBlur = 0;
                   }
 
                   ctx.globalAlpha = Math.max(0, Math.min(1, finalAlpha * viewportFade));
-                  ctx.fillStyle = '#ffffff';
+                  ctx.fillStyle = useActiveColor ? activeColor : inactiveColor;
                   ctx.fillText(lt.ch, effLyricsX + lt.x, screenY + lt.y + curAscent + liftY);
                 }
                 if (curKind !== 'main') ctx.font = fontStr;
@@ -1869,14 +2453,15 @@ export function LyricsStudio({
     setRenderProgress(null);
 
     try {
+      const isAlpha = config.transparentBackground || config.bgType === 'transparent';
       const defaultPath = await invoke<string>('get_default_output_path', {
         title: title || 'lyrics',
         artist: artist || '',
-        transparent: config.transparentBackground,
+        transparent: isAlpha,
       });
       const chosenPath = await save({
         defaultPath,
-        filters: config.transparentBackground
+        filters: isAlpha
           ? [
               { name: 'MOV ProRes 4444 (Прозрачный фон)', extensions: ['mov'] },
               { name: 'WebM VP9 (Прозрачный фон)', extensions: ['webm'] },
@@ -1896,8 +2481,8 @@ export function LyricsStudio({
       }
 
       await invoke<string>('render_lyrics_video', {
-        lines: source.lines,
-        config,
+        lines: editableLines,
+        config: { ...config, transparentBackground: isAlpha },
         audioPath: config.includeAudio ? resolvedAudioPath : null,
         coverPath: resolvedCoverPath,
         title: title || null,
@@ -1913,6 +2498,46 @@ export function LyricsStudio({
       if (!msg.includes('отменён')) {
         setRenderError(msg);
       }
+    }
+  };
+
+  const handleAddToQueue = async () => {
+    try {
+      const isAlpha = config.transparentBackground || config.bgType === 'transparent';
+      const defaultPath = await invoke<string>('get_default_output_path', {
+        title: title || 'lyrics',
+        artist: artist || '',
+        transparent: isAlpha,
+      });
+      const aspectTag = config.height > config.width ? '9x16' : '16x9';
+      const shortSide = Math.min(config.width, config.height);
+      const qTag = shortSide >= 2160 ? '4K' : shortSide >= 1440 ? '2K' : `${shortSide}p`;
+      const suffix = `_${aspectTag}_${qTag}_${config.fps}fps_${Date.now() % 10000}`;
+      const dotIdx = defaultPath.lastIndexOf('.');
+      const autoPath =
+        dotIdx > 0
+          ? `${defaultPath.slice(0, dotIdx)}${suffix}${defaultPath.slice(dotIdx)}`
+          : `${defaultPath}${suffix}.mp4`;
+
+      const job: BatchRenderJob = {
+        id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        label: `${artist ? `${artist} — ` : ''}${title || 'Трек'}`,
+        title: title || 'Трек',
+        artist: artist || '',
+        durationSec: durationSec ?? null,
+        preferredVideoId: audioOverride.videoId ?? null,
+        preferredCoverUrl: audioOverride.coverUrl ?? null,
+        audioPath: audioInfo?.filePath ?? null,
+        coverPath: audioInfo?.coverPath ?? null,
+        lines: editableLines.map((l) => ({ ...l })),
+        config: { ...config, transparentBackground: isAlpha },
+        outputPath: autoPath,
+        status: 'queued',
+        percent: 0,
+      };
+      onAddBatchJob(job);
+    } catch (err) {
+      setRenderError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1938,6 +2563,16 @@ export function LyricsStudio({
         </div>
 
         <div className="studio-audio-status">
+          <button
+            type="button"
+            className="pill-btn"
+            onClick={() => setEditorOpen(true)}
+            title="Редактор строк, таймингов и Tap-to-Sync"
+          >
+            <Pencil size={13} />
+            <span>Редактор</span>
+          </button>
+
           {audioLoading || audioInfo ? (
             <span
               className={`badge ${audioLoading ? 'plain' : 'word'}`}
@@ -1952,7 +2587,10 @@ export function LyricsStudio({
                 ) : (
                   <>
                     <Music2 size={12} />
-                    <span>YT Music · {formatClock(audioInfo!.durationSec)}</span>
+                    <span>
+                      {audioInfo!.sourceKind === 'local' ? 'Локально' : 'YT Music'} ·{' '}
+                      {formatClock(audioInfo!.durationSec)}
+                    </span>
                   </>
                 )}
               </SmoothWidth>
@@ -1960,18 +2598,30 @@ export function LyricsStudio({
           ) : (
             <button type="button" className="pill-btn" onClick={openAudioPicker}>
               <RefreshCw size={13} />
-              Загрузить YT Music
+              Загрузить аудио
             </button>
           )}
         </div>
       </div>
 
-      {audioInfo && (
+      {audioInfo && audioInfo.streamUrl && (
         <audio
           ref={audioRef}
           src={audioInfo.streamUrl}
           preload="auto"
           onEnded={() => setIsPlaying(false)}
+        />
+      )}
+
+      {config.bgType === 'video' && config.bgMediaUrl && (
+        <video
+          ref={bgVideoRef}
+          src={config.bgMediaUrl}
+          muted
+          loop
+          playsInline
+          preload="auto"
+          style={{ display: 'none' }}
         />
       )}
 
@@ -1984,50 +2634,65 @@ export function LyricsStudio({
             />
           </div>
 
-          <div className="transport-bar">
-            <button
-              type="button"
-              className="play-btn"
-              onClick={togglePlay}
-              aria-label={isPlaying ? 'Пауза' : 'Воспроизвести'}
-            >
-              {isPlaying ? <Pause size={16} /> : <Play size={16} />}
-            </button>
+          <div className="transport-card">
+            <div className="transport-bar">
+              <button
+                type="button"
+                className="play-btn"
+                onClick={togglePlay}
+                aria-label={isPlaying ? 'Пауза' : 'Воспроизвести'}
+              >
+                {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+              </button>
 
-            <span className="time-label">{formatClock(uiSec)}</span>
+              <span className="time-label">{formatClock(uiSec)}</span>
 
-            <input
-              type="range"
-              className="timeline-slider"
-              min={0}
-              max={totalDurationSec}
-              step={0.05}
-              value={Math.min(uiSec, totalDurationSec)}
-              onChange={(e) => handleSeek(Number(e.target.value))}
-            />
+              <div className="transport-timeline-slot">
+                {(() => {
+                  const cues = layoutRef.current?.cues ?? [];
+                  const tS = uiSec - config.offsetMs / 1000;
+                  const actIdx = activeCueAt(cues, tS);
+                  const actCue = actIdx >= 0 ? cues[actIdx] : null;
+                  return (
+                    <TimelineABBar
+                      currentSec={uiSec}
+                      totalDurationSec={totalDurationSec}
+                      startSec={config.startSec}
+                      endSec={config.endSec}
+                      activeLineStartSec={actCue && !actCue.isCountdown ? actCue.startS + config.offsetMs / 1000 : null}
+                      activeLineEndSec={actCue && !actCue.isCountdown ? actCue.endS + config.offsetMs / 1000 : null}
+                      onSeek={handleSeek}
+                      onChangeRange={(s, e) =>
+                        setConfig((prev) => ({ ...prev, startSec: s, endSec: e }))
+                      }
+                    />
+                  );
+                })()}
+              </div>
 
-            <span className="time-label">{formatClock(totalDurationSec)}</span>
+              <span className="time-label">{formatClock(totalDurationSec)}</span>
 
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setMuted((m) => !m)}
-              title={muted ? 'Включить звук' : 'Выключить звук'}
-            >
-              {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
-            </button>
-            <input
-              type="range"
-              className="vol-slider"
-              min={0}
-              max={1}
-              step={0.05}
-              value={muted ? 0 : volume}
-              onChange={(e) => {
-                setMuted(false);
-                setVolume(Number(e.target.value));
-              }}
-            />
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setMuted((m) => !m)}
+                title={muted ? 'Включить звук' : 'Выключить звук'}
+              >
+                {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+              </button>
+              <input
+                type="range"
+                className="vol-slider"
+                min={0}
+                max={1}
+                step={0.05}
+                value={muted ? 0 : volume}
+                onChange={(e) => {
+                  setMuted(false);
+                  setVolume(Number(e.target.value));
+                }}
+              />
+            </div>
           </div>
 
           {audioError && <div className="studio-note warn">{audioError}</div>}
@@ -2083,25 +2748,43 @@ export function LyricsStudio({
                 />
               </div>
 
-              <button
-                type="button"
-                className={`render-action-btn ${rendering ? 'cancel' : ''}`}
-                onClick={rendering ? handleCancelRender : handleRender}
-              >
-                <SmoothWidth>
-                  {rendering ? (
-                    <>
-                      <Square size={13} />
-                      <span>Отмена</span>
-                    </>
-                  ) : (
-                    <>
-                      <Film size={15} />
-                      <span>{config.transparentBackground ? 'Рендер Alpha' : 'Рендерить (Rust)'}</span>
-                    </>
-                  )}
-                </SmoothWidth>
-              </button>
+              <div className="render-cta-group">
+                <button
+                  type="button"
+                  className="pill-btn queue-add-btn"
+                  disabled={rendering || batchRunning}
+                  onClick={handleAddToQueue}
+                  title="Добавить текущие настройки и отрезок в пакетную очередь рендера"
+                >
+                  <Layers size={14} />
+                  <span>+ В очередь</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`render-action-btn ${rendering ? 'cancel' : ''}`}
+                  disabled={batchRunning}
+                  onClick={rendering ? handleCancelRender : handleRender}
+                >
+                  <SmoothWidth>
+                    {rendering ? (
+                      <>
+                        <Square size={13} />
+                        <span>Отмена</span>
+                      </>
+                    ) : (
+                      <>
+                        <Film size={15} />
+                        <span>
+                          {config.transparentBackground || config.bgType === 'transparent'
+                            ? 'Рендер Alpha'
+                            : 'Рендерить (Rust)'}
+                        </span>
+                      </>
+                    )}
+                  </SmoothWidth>
+                </button>
+              </div>
             </div>
 
             <div className={`render-progress-collapse ${renderProgress ? 'open' : ''}`} aria-hidden={!renderProgress}>
@@ -2153,9 +2836,88 @@ export function LyricsStudio({
 
             {renderError && <div className="studio-note error">{renderError}</div>}
           </div>
+
+          <RenderQueuePanel
+            jobs={batchJobs}
+            running={batchRunning}
+            onStartQueue={onStartBatch}
+            onCancelQueue={onCancelBatch}
+            onRemoveJob={onRemoveBatchJob}
+            onClearDone={onClearDoneBatch}
+            onOpenOutput={(p) => revealItemInDir(p)}
+          />
         </div>
 
         <aside className="studio-controls">
+          <div className="preset-bar">
+            <div className="preset-bar-row">
+              <Bookmark size={13} className="preset-icon" />
+              <select
+                className="select-pill preset-select"
+                value={selectedPresetId}
+                onChange={(e) => handleSelectPreset(e.target.value)}
+                aria-label="Пресет настроек"
+              >
+                <optgroup label="Готовые пресеты">
+                  {BUILTIN_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </optgroup>
+                {userPresets.length > 0 && (
+                  <optgroup label="Мои пресеты">
+                    {userPresets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setSavingPreset((v) => !v)}
+                title="Сохранить текущие настройки как пресет"
+                aria-label="Сохранить пресет"
+              >
+                <Save size={14} />
+              </button>
+              {userPresets.some((p) => p.id === selectedPresetId) && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => handleDeletePreset(selectedPresetId)}
+                  title="Удалить пресет"
+                  aria-label="Удалить пресет"
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
+            </div>
+
+            {savingPreset && (
+              <div className="preset-save-row">
+                <input
+                  type="text"
+                  className="extra-input"
+                  placeholder="Название пресета..."
+                  value={presetNameDraft}
+                  autoFocus
+                  onChange={(e) => setPresetNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSavePreset();
+                    if (e.key === 'Escape') setSavingPreset(false);
+                  }}
+                />
+                <button type="button" className="pill-btn" onClick={handleSavePreset}>
+                  <Check size={13} />
+                </button>
+              </div>
+            )}
+          </div>
+
           <div className="controls-header">
             <SegmentedControl
               options={TAB_OPTIONS}
@@ -2274,24 +3036,171 @@ export function LyricsStudio({
                   />
                 </label>
 
-                <label className="toggle-row">
-                  <span>Живой фон из обложки (3 орбиты)</span>
-                  <input
-                    type="checkbox"
-                    checked={config.animatedBackground}
-                    disabled={config.transparentBackground}
-                    onChange={(e) => update('animatedBackground', e.target.checked)}
-                  />
-                </label>
+                <div className="control-section-title">Фон и цвета</div>
 
-                <label className="toggle-row">
-                  <span>Прозрачный фон (MOV / WebM Alpha)</span>
-                  <input
-                    type="checkbox"
-                    checked={config.transparentBackground}
-                    onChange={(e) => update('transparentBackground', e.target.checked)}
+                <div className="control-field">
+                  <div className="control-label">
+                    <span>Тип фона</span>
+                  </div>
+                  <SegmentedControl
+                    options={BG_TYPE_OPTIONS}
+                    value={config.transparentBackground ? 'transparent' : config.bgType === 'video' ? 'image' : config.bgType}
+                    onChange={(v) => {
+                      if (v === 'transparent') {
+                        setConfig((p) => ({ ...p, bgType: 'transparent', transparentBackground: true }));
+                      } else if (v === 'image') {
+                        setConfig((p) => ({
+                          ...p,
+                          bgType: p.bgMediaPath ? bgMediaKind : 'image',
+                          transparentBackground: false,
+                        }));
+                      } else {
+                        setConfig((p) => ({
+                          ...p,
+                          bgType: v,
+                          transparentBackground: false,
+                          animatedBackground: v === 'orbits' ? true : p.animatedBackground,
+                        }));
+                      }
+                    }}
+                    compact
+                    full
+                    ariaLabel="Тип фона"
                   />
-                </label>
+                </div>
+
+                {config.bgType === 'orbits' && !config.transparentBackground && (
+                  <label className="toggle-row">
+                    <span>Живой фон из обложки (3 орбиты)</span>
+                    <input
+                      type="checkbox"
+                      checked={config.animatedBackground}
+                      onChange={(e) => update('animatedBackground', e.target.checked)}
+                    />
+                  </label>
+                )}
+
+                {config.bgType === 'solid' && !config.transparentBackground && (
+                  <div className="color-row">
+                    <span>Цвет фона</span>
+                    <label className="color-chip">
+                      <input
+                        type="color"
+                        value={config.bgSolidColor}
+                        onChange={(e) => update('bgSolidColor', e.target.value)}
+                      />
+                      <span>{config.bgSolidColor.toUpperCase()}</span>
+                    </label>
+                  </div>
+                )}
+
+                {config.bgType === 'gradient' && !config.transparentBackground && (
+                  <>
+                    <div className="color-pair-row">
+                      <label className="color-chip">
+                        <input
+                          type="color"
+                          value={config.bgGradientStart}
+                          onChange={(e) => update('bgGradientStart', e.target.value)}
+                        />
+                        <span>Цвет 1</span>
+                      </label>
+                      <label className="color-chip">
+                        <input
+                          type="color"
+                          value={config.bgGradientEnd}
+                          onChange={(e) => update('bgGradientEnd', e.target.value)}
+                        />
+                        <span>Цвет 2</span>
+                      </label>
+                    </div>
+                    <SliderControl
+                      label="Угол градиента"
+                      value={config.bgGradientAngle}
+                      min={0}
+                      max={360}
+                      step={5}
+                      display={`${config.bgGradientAngle}°`}
+                      onChange={(v) => update('bgGradientAngle', v)}
+                    />
+                  </>
+                )}
+
+                {(config.bgType === 'image' || config.bgType === 'video') && !config.transparentBackground && (
+                  <>
+                    <button
+                      type="button"
+                      className="pill-btn full-width"
+                      onClick={handleLoadLocalBackground}
+                    >
+                      <ImageIcon size={13} />
+                      <span>{bgMediaName ? `Фон: ${bgMediaName}` : 'Выбрать фото или видео с диска'}</span>
+                    </button>
+                    <SliderControl
+                      label="Размытие фона"
+                      value={config.bgBlurPx}
+                      min={0}
+                      max={40}
+                      step={1}
+                      display={`${config.bgBlurPx} px`}
+                      onChange={(v) => update('bgBlurPx', v)}
+                    />
+                    <SliderControl
+                      label="Затемнение фона"
+                      value={config.bgDimOpacity}
+                      min={0}
+                      max={0.9}
+                      step={0.05}
+                      display={`${Math.round(config.bgDimOpacity * 100)}%`}
+                      onChange={(v) => update('bgDimOpacity', v)}
+                    />
+                  </>
+                )}
+
+                <div className="color-grid">
+                  <div className="color-row">
+                    <span>Активный текст</span>
+                    <label className="color-chip">
+                      <input
+                        type="color"
+                        value={config.textColor}
+                        onChange={(e) => update('textColor', e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="color-row">
+                    <span>Неактивный</span>
+                    <label className="color-chip">
+                      <input
+                        type="color"
+                        value={config.inactiveTextColor}
+                        onChange={(e) => update('inactiveTextColor', e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="color-row">
+                    <span>Свечение (Glow)</span>
+                    <label className="color-chip">
+                      <input
+                        type="color"
+                        value={config.glowColor}
+                        onChange={(e) => update('glowColor', e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <SliderControl
+                  label="Сила свечения букв"
+                  value={config.glowIntensity}
+                  min={0}
+                  max={200}
+                  step={5}
+                  display={`${config.glowIntensity}%`}
+                  onChange={(v) => update('glowIntensity', v)}
+                />
+
+                <div className="control-section-title">Вокал, транскрипция и перевод</div>
 
                 <label className="toggle-row">
                   <span>Бэк-вокал в скобках подстрочкой</span>
@@ -2319,6 +3228,47 @@ export function LyricsStudio({
                     onChange={(e) => update('showRomanization', e.target.checked)}
                   />
                 </label>
+
+                <label className="toggle-row">
+                  <span>Перевод под строкой (бесплатно)</span>
+                  <input
+                    type="checkbox"
+                    checked={config.showTranslation}
+                    onChange={(e) => update('showTranslation', e.target.checked)}
+                  />
+                </label>
+
+                {config.showTranslation && (
+                  <div className="control-field">
+                    <div className="font-row">
+                      <select
+                        className="select-pill"
+                        value={config.translationLang}
+                        onChange={(e) => {
+                          const lang = e.target.value;
+                          update('translationLang', lang);
+                          translatedLangRef.current = null;
+                        }}
+                      >
+                        {TRANSLATION_LANGS.map((l) => (
+                          <option key={l.code} value={l.code}>
+                            {l.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="pill-btn font-add-btn"
+                        disabled={translating}
+                        onClick={() => runTranslation(config.translationLang, true)}
+                      >
+                        {translating ? <Loader2 size={13} className="spinner" /> : <Languages size={13} />}
+                        <span>{translating ? 'Перевод...' : 'Перевести'}</span>
+                      </button>
+                    </div>
+                    {translateError && <div className="studio-note error">{translateError}</div>}
+                  </div>
+                )}
 
                 <div className="control-field">
                   <div className="control-label">
@@ -2503,6 +3453,18 @@ export function LyricsStudio({
                   />
                 )}
 
+                {config.showTranslation && (
+                  <SliderControl
+                    label="Отступ до перевода"
+                    value={config.translationGapPx}
+                    min={-8}
+                    max={28}
+                    step={1}
+                    display={`${config.translationGapPx > 0 ? '+' : ''}${config.translationGapPx} px`}
+                    onChange={(v) => update('translationGapPx', v)}
+                  />
+                )}
+
                 {config.showCover && (config.showTitle || config.showArtist) && (
                   <SliderControl
                     label="Отступ от обложки до названия"
@@ -2585,7 +3547,7 @@ export function LyricsStudio({
                 </div>
 
                 <label className="toggle-row">
-                  <span>Добавить аудио из YouTube Music</span>
+                  <span>Добавить аудио в видео</span>
                   <input
                     type="checkbox"
                     checked={config.includeAudio}
@@ -2593,10 +3555,48 @@ export function LyricsStudio({
                   />
                 </label>
 
+                <div className="control-section-title">Свои файлы с диска</div>
+
+                <div className="local-io-grid">
+                  <button type="button" className="pill-btn" onClick={handleLoadLocalAudio}>
+                    <Upload size={13} />
+                    <span>Аудио (.mp3/.wav)</span>
+                  </button>
+                  <button type="button" className="pill-btn" onClick={handleLoadLocalCover}>
+                    <ImageIcon size={13} />
+                    <span>Своя обложка</span>
+                  </button>
+                  <button type="button" className="pill-btn full-span" onClick={handleImportLyricsFile}>
+                    <FileText size={13} />
+                    <span>Импорт текста (.lrc / .ttml / .srt)</span>
+                  </button>
+                </div>
+
+                <div className="control-section-title">Экспорт караоке-субтитров</div>
+
+                <div className="sub-export-row">
+                  <button type="button" className="pill-btn" onClick={() => handleExportSubtitles('ass')}>
+                    <Download size={12} />
+                    <span>.ASS (\kf)</span>
+                  </button>
+                  <button type="button" className="pill-btn" onClick={() => handleExportSubtitles('srt')}>
+                    <Download size={12} />
+                    <span>.SRT</span>
+                  </button>
+                  <button type="button" className="pill-btn" onClick={() => handleExportSubtitles('lrc')}>
+                    <Download size={12} />
+                    <span>.LRC</span>
+                  </button>
+                </div>
+                {subExportMsg && <div className="studio-note">{subExportMsg}</div>}
+
                 <button
                   type="button"
                   className="pill-btn full-width"
-                  onClick={() => setConfig(DEFAULT_ANIMATION_CONFIG)}
+                  onClick={() => {
+                    setConfig(DEFAULT_ANIMATION_CONFIG);
+                    setSelectedPresetId('builtin_tesify');
+                  }}
                 >
                   <RotateCcw size={13} />
                   Сбросить к стандарту TesifyV2
@@ -2672,6 +3672,17 @@ export function LyricsStudio({
               ariaLabel="Источник аудио"
             />
 
+            <div className="picker-local-row">
+              <button type="button" className="pill-btn" onClick={handleLoadLocalAudio}>
+                <Upload size={13} />
+                <span>Загрузить аудио с диска</span>
+              </button>
+              <button type="button" className="pill-btn" onClick={handleLoadLocalCover}>
+                <ImageIcon size={13} />
+                <span>Своя обложка</span>
+              </button>
+            </div>
+
             {pickerError && <div className="studio-note error">{pickerError}</div>}
 
             <div className="audio-modal-results">
@@ -2715,6 +3726,17 @@ export function LyricsStudio({
           </div>
         </div>
       )}
+
+      <LyricsEditorModal
+        open={editorOpen}
+        lines={editableLines}
+        currentTimeSec={uiSec}
+        isPlaying={isPlaying}
+        onTogglePlay={togglePlay}
+        onSeek={handleSeek}
+        onChangeLines={setEditableLines}
+        onClose={() => setEditorOpen(false)}
+      />
     </div>
   );
 }

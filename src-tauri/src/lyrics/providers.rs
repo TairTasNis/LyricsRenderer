@@ -475,6 +475,7 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                 background: None,
                 alignment: None,
                 romanization: None,
+                translation: None,
             }))
         } else {
             None
@@ -508,6 +509,7 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                 background,
                 alignment: Some(alignment),
                 romanization,
+                translation: None,
             });
         } else if let Some(bg_line) = background {
             lines.push(LyricLine {
@@ -518,6 +520,7 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                 background: Some(bg_line),
                 alignment: Some(alignment),
                 romanization,
+                translation: None,
             });
         } else if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
             let trimmed = txt.trim();
@@ -530,6 +533,7 @@ fn parse_lyrics_plus_json(body: &str) -> Option<Vec<LyricLine>> {
                     background: None,
                     alignment: Some(alignment),
                     romanization,
+                    translation: None,
                 });
             }
         }
@@ -766,6 +770,7 @@ pub async fn fetch_paxsenix(ctx: &FetchContext) -> Option<ProviderSuccess> {
                         background: None,
                         alignment: Some("start".to_string()),
                         romanization: None,
+                translation: None,
                     });
                 }
             }

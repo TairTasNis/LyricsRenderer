@@ -21,6 +21,7 @@ export interface LyricLine {
   background?: LyricLine;
   alignment?: 'start' | 'end';
   romanization?: string;
+  translation?: string;
 }
 
 export interface ProviderResult {
@@ -91,6 +92,53 @@ export interface CustomFontInfo {
   fontUrl: string;
 }
 
+export interface LocalMediaInfo {
+  filePath: string;
+  url: string;
+  kind: 'image' | 'video' | string;
+  fileName: string;
+}
+
+export interface StylePreset {
+  id: string;
+  name: string;
+  config: Partial<AnimationConfig>;
+  createdAtMs: number;
+  builtin?: boolean;
+}
+
+export interface TrackHistoryEntry {
+  id: string;
+  title: string;
+  artist: string;
+  durationSec: number | null;
+  coverUrl: string | null;
+  preferredVideoId: string | null;
+  sourceName: string;
+  syncType: string;
+  updatedAtMs: number;
+  sourceSnapshot: ProviderResult;
+  configSnapshot?: Partial<AnimationConfig> | null;
+}
+
+export interface BatchRenderJob {
+  id: string;
+  label: string;
+  title: string;
+  artist: string;
+  durationSec: number | null;
+  preferredVideoId: string | null;
+  preferredCoverUrl: string | null;
+  audioPath: string | null;
+  coverPath: string | null;
+  lines: LyricLine[];
+  config: AnimationConfig;
+  outputPath: string;
+  status: 'queued' | 'rendering' | 'done' | 'error' | 'cancelled';
+  percent: number;
+  error?: string;
+}
+
 export interface ResolvedTrackLink {
   provider: 'spotify' | 'youtube_music' | 'youtube' | string;
   title: string;
@@ -103,6 +151,7 @@ export interface ResolvedTrackLink {
 
 export type LyricsAnimationMode = 'letter' | 'word' | 'line';
 export type LyricsAlign = 'left' | 'center' | 'right';
+export type BackgroundType = 'orbits' | 'solid' | 'gradient' | 'image' | 'video' | 'transparent';
 
 export interface AnimationConfig {
   width: number;
@@ -131,7 +180,23 @@ export interface AnimationConfig {
   splitBgVocals: boolean;
   duetAlignment: boolean;
   showRomanization: boolean;
+  showTranslation: boolean;
+  translationLang: string;
+  translationGapPx: number;
   transparentBackground: boolean;
+  textColor: string;
+  inactiveTextColor: string;
+  glowColor: string;
+  glowIntensity: number;
+  bgType: BackgroundType;
+  bgSolidColor: string;
+  bgGradientStart: string;
+  bgGradientEnd: string;
+  bgGradientAngle: number;
+  bgMediaPath: string | null;
+  bgMediaUrl: string | null;
+  bgBlurPx: number;
+  bgDimOpacity: number;
   introOutroSplit: boolean;
   rowTransitionMs: number;
   rowStaggerMs: number;
@@ -181,7 +246,23 @@ export const DEFAULT_ANIMATION_CONFIG: AnimationConfig = {
   splitBgVocals: true,
   duetAlignment: true,
   showRomanization: false,
+  showTranslation: false,
+  translationLang: 'ru',
+  translationGapPx: 1,
   transparentBackground: false,
+  textColor: '#ffffff',
+  inactiveTextColor: '#ffffff',
+  glowColor: '#ffffff',
+  glowIntensity: 100,
+  bgType: 'orbits',
+  bgSolidColor: '#121212',
+  bgGradientStart: '#1e293b',
+  bgGradientEnd: '#0f172a',
+  bgGradientAngle: 135,
+  bgMediaPath: null,
+  bgMediaUrl: null,
+  bgBlurPx: 0,
+  bgDimOpacity: 0.35,
   introOutroSplit: false,
   rowTransitionMs: 640,
   rowStaggerMs: 45,

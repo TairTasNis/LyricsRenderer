@@ -533,6 +533,7 @@ pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
                 background: None,
                 alignment: None,
                 romanization: None,
+            translation: None,
             }))
         } else {
             None
@@ -555,6 +556,7 @@ pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
                         background: None,
                         alignment: Some(alignment),
                         romanization,
+                        translation: None,
                     });
                 }
             }
@@ -571,6 +573,7 @@ pub fn parse_ttml(ttml: &str) -> Vec<LyricLine> {
                 background,
                 alignment: Some(alignment),
                 romanization,
+                translation: None,
             });
         }
     }
@@ -657,6 +660,7 @@ pub fn parse_karaoke_lrc(raw: &str) -> Vec<LyricLine> {
             background: None,
             alignment: Some("start".to_string()),
             romanization: None,
+            translation: None,
         });
     }
     lines.sort_by_key(|l| l.time_ms);
@@ -708,6 +712,7 @@ pub fn parse_enhanced_lrc(lrc: &str) -> Vec<LyricLine> {
                     background: None,
                     alignment: Some("start".to_string()),
                     romanization: None,
+            translation: None,
                 });
             }
             continue;
@@ -744,6 +749,7 @@ pub fn parse_enhanced_lrc(lrc: &str) -> Vec<LyricLine> {
             background: None,
             alignment: Some("start".to_string()),
             romanization: None,
+            translation: None,
         });
     }
     lines
@@ -787,6 +793,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                 background: None,
                 alignment: Some("start".to_string()),
                 romanization: None,
+            translation: None,
             });
         }
     }
@@ -810,6 +817,7 @@ pub fn parse_plain_lyrics(content: &str) -> Vec<LyricLine> {
             background: None,
             alignment: Some("start".to_string()),
             romanization: None,
+            translation: None,
         })
         .collect()
 }

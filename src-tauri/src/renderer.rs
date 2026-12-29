@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,14 @@ fn default_bg_scale() -> f32 { 68.0 }
 fn default_roman_gap() -> f32 { 1.0 }
 fn default_cover_meta_gap() -> f32 { 26.0 }
 fn default_title_artist_gap() -> f32 { 8.0 }
+fn default_white() -> String { "#ffffff".to_string() }
+fn default_bg_type() -> String { "orbits".to_string() }
+fn default_bg_solid() -> String { "#121212".to_string() }
+fn default_bg_grad_start() -> String { "#1e293b".to_string() }
+fn default_bg_grad_end() -> String { "#0f172a".to_string() }
+fn default_135() -> f32 { 135.0 }
+fn default_bg_dim() -> f32 { 0.35 }
+fn default_ru() -> String { "ru".to_string() }
 fn default_45() -> f32 { 45.0 }
 fn default_640() -> f32 { 640.0 }
 fn default_past_min_op() -> f32 { 0.16 }
@@ -94,7 +102,39 @@ pub struct AnimationConfig {
     #[serde(default)]
     pub show_romanization: bool,
     #[serde(default)]
+    pub show_translation: bool,
+    #[serde(default = "default_ru")]
+    pub translation_lang: String,
+    #[serde(default = "default_roman_gap")]
+    pub translation_gap_px: f32,
+    #[serde(default)]
     pub transparent_background: bool,
+    #[serde(default = "default_white")]
+    pub text_color: String,
+    #[serde(default = "default_white")]
+    pub inactive_text_color: String,
+    #[serde(default = "default_white")]
+    pub glow_color: String,
+    #[serde(default = "default_100")]
+    pub glow_intensity: f32,
+    #[serde(default = "default_bg_type")]
+    pub bg_type: String, // "orbits" | "solid" | "gradient" | "image" | "video" | "transparent"
+    #[serde(default = "default_bg_solid")]
+    pub bg_solid_color: String,
+    #[serde(default = "default_bg_grad_start")]
+    pub bg_gradient_start: String,
+    #[serde(default = "default_bg_grad_end")]
+    pub bg_gradient_end: String,
+    #[serde(default = "default_135")]
+    pub bg_gradient_angle: f32,
+    #[serde(default)]
+    pub bg_media_path: Option<String>,
+    #[serde(default)]
+    pub bg_media_url: Option<String>,
+    #[serde(default)]
+    pub bg_blur_px: f32,
+    #[serde(default = "default_bg_dim")]
+    pub bg_dim_opacity: f32,
     #[serde(default)]
     pub intro_outro_split: bool,
     #[serde(default = "default_640")]
@@ -256,6 +296,7 @@ enum CueKind {
         words: Vec<CueWord>,
         bg_words: Vec<CueWord>,
         romanization: Option<String>,
+        translation: Option<String>,
         is_duet_right: bool,
     },
     Countdown,
@@ -492,6 +533,7 @@ fn build_lyric_cues(
     split_bg_vocals: bool,
     duet_alignment: bool,
     show_romanization: bool,
+    show_translation: bool,
     suppress_initial_countdown: bool,
 ) -> Vec<Cue> {
     let mut cues: Vec<Cue> = Vec::new();
@@ -575,6 +617,16 @@ fn build_lyric_cues(
             None
         };
 
+        let translation = if show_translation {
+            line.translation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
         cues.push(Cue {
             start_s,
             end_s,
@@ -582,6 +634,7 @@ fn build_lyric_cues(
                 words: main_words,
                 bg_words,
                 romanization,
+                translation,
                 is_duet_right,
             },
         });
@@ -615,6 +668,7 @@ enum LetterKind {
     Main,
     Bg,
     Roman,
+    Translation,
 }
 
 #[derive(Clone)]
@@ -772,6 +826,7 @@ fn layout_and_bake_rows(
     bg_vocal_scale: f32,
     bg_vocal_gap_px: f32,
     roman_gap_px: f32,
+    translation_gap_px: f32,
     max_width: f32,
     default_align: &str,
     pad_v: f32,
@@ -851,6 +906,7 @@ fn layout_and_bake_rows(
                 words,
                 bg_words,
                 romanization,
+                translation,
                 is_duet_right,
             } => {
                 let row_align = if has_any_duet {
@@ -1098,7 +1154,83 @@ fn layout_and_bake_rows(
                     }
                 }
 
-                let h = if roman_lines > 0 {
+                // 4. Wrap optional translation sub-line
+                let mut wrapped_trans: Vec<Vec<LayoutLetter>> = Vec::new();
+                if let Some(tr_str) = translation.as_deref() {
+                    let mut cur_line: Vec<LayoutLetter> = Vec::new();
+                    let mut cur_x = 0.0f32;
+                    for word in tr_str.split_whitespace() {
+                        let chars: Vec<char> = word.chars().collect();
+                        let mut word_w = 0.0f32;
+                        for &ch in &chars {
+                            if ch != ' ' && !roman_glyphs.contains_key(&ch) {
+                                if let Some(g) = cache_glyph_for(med_font, roman_px_size, ch) {
+                                    roman_glyphs.insert(ch, g);
+                                }
+                            }
+                            word_w += (roman_scaled.h_advance(med_font.glyph_id(ch)) + roman_letter_spacing).max(1.0);
+                        }
+                        let needed = if cur_line.is_empty() { word_w } else { roman_space_adv + word_w };
+                        if !cur_line.is_empty() && cur_x + needed > max_width {
+                            wrapped_trans.push(std::mem::take(&mut cur_line));
+                            cur_x = 0.0;
+                        }
+                        if !cur_line.is_empty() {
+                            cur_x += roman_space_adv;
+                        }
+                        for ch in chars {
+                            let adv = (roman_scaled.h_advance(med_font.glyph_id(ch)) + roman_letter_spacing).max(1.0);
+                            cur_line.push(LayoutLetter {
+                                ch,
+                                x: cur_x,
+                                y: 0.0,
+                                letter_idx: 0,
+                                word_letter_count: 1,
+                                word_start_s: cue.start_s,
+                                word_end_s: cue.end_s,
+                                kind: LetterKind::Translation,
+                            });
+                            cur_x += adv;
+                        }
+                    }
+                    if !cur_line.is_empty() {
+                        wrapped_trans.push(cur_line);
+                    }
+                }
+                let trans_lines = wrapped_trans.len();
+                let after_roman_y = if roman_lines > 0 {
+                    roman_top_y + roman_lines as f32 * roman_line_height
+                } else {
+                    after_vocals_y
+                };
+                let trans_top_y = after_roman_y + translation_gap_px * scale_factor;
+                for (ri, rline) in wrapped_trans.into_iter().enumerate() {
+                    let rw = rline
+                        .last()
+                        .map(|l| l.x + roman_scaled.h_advance(med_font.glyph_id(l.ch)))
+                        .unwrap_or(0.0);
+                    let x_off = match row_align {
+                        "center" => (max_width - rw) * 0.5,
+                        "right" => (max_width - rw).max(0.0),
+                        _ => 0.0,
+                    };
+                    let y = trans_top_y + ri as f32 * roman_line_height;
+                    for mut lt in rline {
+                        lt.x += x_off;
+                        lt.y = y;
+                        if let Some(g) = roman_glyphs.get(&lt.ch) {
+                            let gx0 = lt.x.round() as i32 + g.min_x;
+                            let gx1 = gx0 + g.width as i32;
+                            min_lx = min_lx.min(gx0);
+                            max_lx = max_lx.max(gx1);
+                        }
+                        flat.push(lt);
+                    }
+                }
+
+                let h = if trans_lines > 0 {
+                    trans_top_y + trans_lines as f32 * roman_line_height + eff_pad_v
+                } else if roman_lines > 0 {
                     roman_top_y + roman_lines as f32 * roman_line_height + eff_pad_v
                 } else {
                     after_vocals_y + eff_pad_v
@@ -1118,7 +1250,7 @@ fn layout_and_bake_rows(
                     let (g_opt, cur_ascent, weight256) = match lt.kind {
                         LetterKind::Main => (glyphs.get(&lt.ch), ascent, 256u32),
                         LetterKind::Bg => (bg_glyphs.get(&lt.ch), bg_ascent, 218u32),
-                        LetterKind::Roman => (roman_glyphs.get(&lt.ch), roman_ascent, 158u32),
+                        LetterKind::Roman | LetterKind::Translation => (roman_glyphs.get(&lt.ch), roman_ascent, 168u32),
                     };
                     let Some(g) = g_opt else { continue };
                     let gx0 = row_pad + (lt.x.round() as i32 - bbox_x) + g.min_x;
@@ -1311,6 +1443,210 @@ fn load_cover_assets(cover_path: Option<&str>, card_px: usize) -> Option<CoverAs
         card_rgba,
         card_size: card_px,
     })
+}
+
+fn parse_hex_rgb(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        ) {
+            return [r, g, b];
+        }
+    } else if s.len() == 3 {
+        let mut out = [0u8; 3];
+        let mut ok = true;
+        for (i, ch) in s.chars().enumerate() {
+            if let Some(d) = ch.to_digit(16) {
+                out[i] = (d as u8) * 17;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return out;
+        }
+    }
+    fallback
+}
+
+fn build_solid_bg_rgb(w: usize, h: usize, color: [u8; 3]) -> Vec<u8> {
+    let mut buf = vec![0u8; w * h * 3];
+    for px in buf.chunks_exact_mut(3) {
+        px[0] = color[0];
+        px[1] = color[1];
+        px[2] = color[2];
+    }
+    buf
+}
+
+fn build_gradient_bg_rgb(w: usize, h: usize, c0: [u8; 3], c1: [u8; 3], angle_deg: f32) -> Vec<u8> {
+    let mut buf = vec![0u8; w * h * 3];
+    let rad = angle_deg.to_radians();
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let fw = w.max(1) as f32;
+    let fh = h.max(1) as f32;
+    for y in 0..h {
+        let ny = (y as f32 / fh) - 0.5;
+        let row = y * w * 3;
+        for x in 0..w {
+            let nx = (x as f32 / fw) - 0.5;
+            let t = ((nx * dx + ny * dy) + 0.5).clamp(0.0, 1.0);
+            let idx = row + x * 3;
+            buf[idx] = (c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * t).round().clamp(0.0, 255.0) as u8;
+            buf[idx + 1] = (c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * t).round().clamp(0.0, 255.0) as u8;
+            buf[idx + 2] = (c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * t).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    buf
+}
+
+fn load_custom_bg_image_rgb(
+    path: &str,
+    w: usize,
+    h: usize,
+    blur_px: f32,
+    dim_opacity: f32,
+    scale_factor: f32,
+) -> Option<Vec<u8>> {
+    if path.trim().is_empty() || !Path::new(path).exists() {
+        return None;
+    }
+    let img = image::open(path).ok()?.to_rgba8();
+    let (iw, ih) = img.dimensions();
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    let target_aspect = w as f32 / h.max(1) as f32;
+    let img_aspect = iw as f32 / ih as f32;
+    let (cw, ch, cx, cy) = if img_aspect > target_aspect {
+        let new_w = ((ih as f32) * target_aspect).round().clamp(1.0, iw as f32) as u32;
+        (new_w, ih, (iw - new_w) / 2, 0)
+    } else {
+        let new_h = ((iw as f32) / target_aspect).round().clamp(1.0, ih as f32) as u32;
+        (iw, new_h, 0, (ih - new_h) / 2)
+    };
+    let cropped = image::imageops::crop_imm(&img, cx, cy, cw, ch).to_image();
+
+    let rgba = if blur_px > 0.5 {
+        let bw = (w / 4).max(160);
+        let bh = (h / 4).max(90);
+        let mut small = image::imageops::resize(
+            &cropped,
+            bw as u32,
+            bh as u32,
+            image::imageops::FilterType::Triangle,
+        )
+        .into_raw();
+        let rad = ((blur_px * scale_factor * 0.25).round() as usize).clamp(1, 32);
+        let mut tmp = vec![0u8; small.len()];
+        for _ in 0..3 {
+            box_blur_rgba_h(&small, &mut tmp, bw, bh, rad);
+            box_blur_rgba_v(&tmp, &mut small, bw, bh, rad);
+        }
+        let small_img = image::RgbaImage::from_raw(bw as u32, bh as u32, small)?;
+        image::imageops::resize(&small_img, w as u32, h as u32, image::imageops::FilterType::Triangle)
+            .into_raw()
+    } else {
+        image::imageops::resize(&cropped, w as u32, h as u32, image::imageops::FilterType::CatmullRom)
+            .into_raw()
+    };
+
+    let keep = (1.0 - dim_opacity.clamp(0.0, 0.95)).clamp(0.05, 1.0);
+    let mut rgb = vec![0u8; w * h * 3];
+    for (i, px) in rgba.chunks_exact(4).enumerate() {
+        let o = i * 3;
+        rgb[o] = (px[0] as f32 * keep).round() as u8;
+        rgb[o + 1] = (px[1] as f32 * keep).round() as u8;
+        rgb[o + 2] = (px[2] as f32 * keep).round() as u8;
+    }
+    Some(rgb)
+}
+
+struct VideoBgReader {
+    child: std::process::Child,
+    stdout: BufReader<std::process::ChildStdout>,
+    frame_len: usize,
+    dim_keep256: u32,
+}
+
+impl VideoBgReader {
+    fn open(
+        path: &str,
+        w: usize,
+        h: usize,
+        fps: u32,
+        blur_px: f32,
+        dim_opacity: f32,
+        scale_factor: f32,
+    ) -> Option<Self> {
+        if path.trim().is_empty() || !Path::new(path).exists() {
+            return None;
+        }
+        let mut vf = format!(
+            "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}"
+        );
+        if blur_px > 0.5 {
+            let sigma = (blur_px * scale_factor * 0.55).clamp(0.5, 40.0);
+            vf.push_str(&format!(",gblur=sigma={sigma:.2}"));
+        }
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-stream_loop",
+            "-1",
+            "-i",
+            path,
+            "-vf",
+            &vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().ok()?;
+        let stdout = BufReader::with_capacity(4 * 1024 * 1024, child.stdout.take()?);
+        let keep = (1.0 - dim_opacity.clamp(0.0, 0.95)).clamp(0.05, 1.0);
+        Some(Self {
+            child,
+            stdout,
+            frame_len: w * h * 3,
+            dim_keep256: (keep * 256.0).round() as u32,
+        })
+    }
+
+    fn read_frame(&mut self) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; self.frame_len];
+        if self.stdout.read_exact(&mut buf).is_err() {
+            return None;
+        }
+        if self.dim_keep256 < 255 {
+            let k = self.dim_keep256;
+            for b in &mut buf {
+                *b = ((*b as u32 * k + 128) >> 8) as u8;
+            }
+        }
+        Some(buf)
+    }
+}
+
+impl Drop for VideoBgReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn build_tesify_base_bg_rgb(w: usize, h: usize) -> Vec<u8> {
@@ -2137,12 +2473,33 @@ impl FrameCanvas {
         scale: f32,
         opacity: f32,
     ) {
+        self.blit_colored_alpha(
+            fw, fh, mask, mw, mh, dest_x, dest_y, origin_x_in_mask, origin_y_in_mask, scale, opacity, [255, 255, 255],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_colored_alpha(
+        &mut self,
+        fw: usize,
+        fh: usize,
+        mask: &[u8],
+        mw: usize,
+        mh: usize,
+        dest_x: f32,
+        dest_y: f32,
+        origin_x_in_mask: f32,
+        origin_y_in_mask: f32,
+        scale: f32,
+        opacity: f32,
+        color: [u8; 3],
+    ) {
         match self {
-            FrameCanvas::Rgb(frame) => blit_white_alpha_rgb(
-                frame, fw, fh, mask, mw, mh, dest_x, dest_y, origin_x_in_mask, origin_y_in_mask, scale, opacity,
+            FrameCanvas::Rgb(frame) => blit_colored_alpha_rgb(
+                frame, fw, fh, mask, mw, mh, dest_x, dest_y, origin_x_in_mask, origin_y_in_mask, scale, opacity, color,
             ),
-            FrameCanvas::Rgba(frame) => blit_white_alpha_rgba(
-                frame, fw, fh, mask, mw, mh, dest_x, dest_y, origin_x_in_mask, origin_y_in_mask, scale, opacity,
+            FrameCanvas::Rgba(frame) => blit_colored_alpha_rgba(
+                frame, fw, fh, mask, mw, mh, dest_x, dest_y, origin_x_in_mask, origin_y_in_mask, scale, opacity, color,
             ),
         }
     }
@@ -2234,7 +2591,7 @@ impl FrameCanvas {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blit_white_alpha_rgba(
+fn blit_colored_alpha_rgba(
     frame: &mut [u8],
     fw: usize,
     fh: usize,
@@ -2247,11 +2604,15 @@ fn blit_white_alpha_rgba(
     origin_y_in_mask: f32,
     scale: f32,
     opacity: f32,
+    color: [u8; 3],
 ) {
     let op256 = (opacity.clamp(0.0, 1.0) * 256.0).round() as u32;
     if op256 == 0 || mw == 0 || mh == 0 {
         return;
     }
+    let cr = color[0] as u32;
+    let cg = color[1] as u32;
+    let cb = color[2] as u32;
 
     if (scale - 1.0).abs() < 0.002 {
         let dx = dest_x.round() as i32;
@@ -2270,10 +2631,13 @@ fn blit_white_alpha_rgba(
                 if ma == 0 { continue; }
                 let a = ((ma * op256) >> 8).min(255);
                 let inv = 255 - a;
+                let sr = (cr * a + 128) >> 8;
+                let sg = (cg * a + 128) >> 8;
+                let sb = (cb * a + 128) >> 8;
                 let fidx = f_row + (dx + lx as i32) as usize * 4;
-                frame[fidx] = (a + ((frame[fidx] as u32 * inv + 128) >> 8)).min(255) as u8;
-                frame[fidx + 1] = (a + ((frame[fidx + 1] as u32 * inv + 128) >> 8)).min(255) as u8;
-                frame[fidx + 2] = (a + ((frame[fidx + 2] as u32 * inv + 128) >> 8)).min(255) as u8;
+                frame[fidx] = (sr + ((frame[fidx] as u32 * inv + 128) >> 8)).min(255) as u8;
+                frame[fidx + 1] = (sg + ((frame[fidx + 1] as u32 * inv + 128) >> 8)).min(255) as u8;
+                frame[fidx + 2] = (sb + ((frame[fidx + 2] as u32 * inv + 128) >> 8)).min(255) as u8;
                 frame[fidx + 3] = (a + ((frame[fidx + 3] as u32 * inv + 128) >> 8)).min(255) as u8;
             }
         }
@@ -2322,10 +2686,13 @@ fn blit_white_alpha_rgba(
                         let a = ((ma * op256) >> 8).min(255);
                         if a > 0 {
                             let inv = 255 - a;
+                            let sr = (cr * a + 128) >> 8;
+                            let sg = (cg * a + 128) >> 8;
+                            let sb = (cb * a + 128) >> 8;
                             let fidx = f_row + fx * 4;
-                            frame[fidx] = (a + ((frame[fidx] as u32 * inv + 128) >> 8)).min(255) as u8;
-                            frame[fidx + 1] = (a + ((frame[fidx + 1] as u32 * inv + 128) >> 8)).min(255) as u8;
-                            frame[fidx + 2] = (a + ((frame[fidx + 2] as u32 * inv + 128) >> 8)).min(255) as u8;
+                            frame[fidx] = (sr + ((frame[fidx] as u32 * inv + 128) >> 8)).min(255) as u8;
+                            frame[fidx + 1] = (sg + ((frame[fidx + 1] as u32 * inv + 128) >> 8)).min(255) as u8;
+                            frame[fidx + 2] = (sb + ((frame[fidx + 2] as u32 * inv + 128) >> 8)).min(255) as u8;
                             frame[fidx + 3] = (a + ((frame[fidx + 3] as u32 * inv + 128) >> 8)).min(255) as u8;
                         }
                     }
@@ -2440,7 +2807,7 @@ fn blit_overlay_rgb(frame: &mut [u8], fw: usize, fh: usize, ov: &StaticOverlay) 
 //   out = dst + ((255 - dst) * eff_a + 128) >> 8
 // ============================================================================
 #[allow(clippy::too_many_arguments)]
-fn blit_white_alpha_rgb(
+fn blit_colored_alpha_rgb(
     frame: &mut [u8],
     fw: usize,
     fh: usize,
@@ -2453,13 +2820,16 @@ fn blit_white_alpha_rgb(
     origin_y_in_mask: f32,
     scale: f32,
     opacity: f32,
+    color: [u8; 3],
 ) {
     let op256 = (opacity.clamp(0.0, 1.0) * 256.0).round() as u32;
     if op256 == 0 || mw == 0 || mh == 0 {
         return;
     }
+    let cr = color[0] as i32;
+    let cg = color[1] as i32;
+    let cb = color[2] as i32;
 
-    // Fast path: unscaled (active row, scale ≈ 1.0!) — zero bilinear overhead!
     if (scale - 1.0).abs() < 0.002 {
         let dx = dest_x.round() as i32;
         let dy = dest_y.round() as i32;
@@ -2477,20 +2847,19 @@ fn blit_white_alpha_rgb(
                 if ma == 0 {
                     continue;
                 }
-                let a = (ma * op256) >> 8;
+                let a = ((ma * op256) >> 8).min(256) as i32;
                 let fidx = f_row + (dx + lx as i32) as usize * 3;
-                let dr = frame[fidx] as u32;
-                let dg = frame[fidx + 1] as u32;
-                let db = frame[fidx + 2] as u32;
-                frame[fidx] = (dr + (((255 - dr) * a + 128) >> 8)) as u8;
-                frame[fidx + 1] = (dg + (((255 - dg) * a + 128) >> 8)) as u8;
-                frame[fidx + 2] = (db + (((255 - db) * a + 128) >> 8)) as u8;
+                let dr = frame[fidx] as i32;
+                let dg = frame[fidx + 1] as i32;
+                let db = frame[fidx + 2] as i32;
+                frame[fidx] = (dr + (((cr - dr) * a + 128) >> 8)).clamp(0, 255) as u8;
+                frame[fidx + 1] = (dg + (((cg - dg) * a + 128) >> 8)).clamp(0, 255) as u8;
+                frame[fidx + 2] = (db + (((cb - db) * a + 128) >> 8)).clamp(0, 255) as u8;
             }
         }
         return;
     }
 
-    // Fixed-point 16.16 bilinear scaled path (inactive rows at scale 0.965..1.0)
     let ox_screen = dest_x + origin_x_in_mask;
     let oy_screen = dest_y + origin_y_in_mask;
     let x_min = (ox_screen - origin_x_in_mask * scale).floor().max(0.0) as usize;
@@ -2530,15 +2899,15 @@ fn blit_white_alpha_rgb(
                         let wx = ((sx_fp & 0xFFFF) >> 8) as u32;
                         let inv_wx = 256 - wx;
                         let ma = (a00 * inv_wx * inv_wy + a10 * wx * inv_wy + a01 * inv_wx * wy + a11 * wx * wy) >> 16;
-                        let a = (ma * op256) >> 8;
+                        let a = ((ma * op256) >> 8).min(256) as i32;
                         if a > 0 {
                             let fidx = f_row + fx * 3;
-                            let dr = frame[fidx] as u32;
-                            let dg = frame[fidx + 1] as u32;
-                            let db = frame[fidx + 2] as u32;
-                            frame[fidx] = (dr + (((255 - dr) * a + 128) >> 8)) as u8;
-                            frame[fidx + 1] = (dg + (((255 - dg) * a + 128) >> 8)) as u8;
-                            frame[fidx + 2] = (db + (((255 - db) * a + 128) >> 8)) as u8;
+                            let dr = frame[fidx] as i32;
+                            let dg = frame[fidx + 1] as i32;
+                            let db = frame[fidx + 2] as i32;
+                            frame[fidx] = (dr + (((cr - dr) * a + 128) >> 8)).clamp(0, 255) as u8;
+                            frame[fidx + 1] = (dg + (((cg - dg) * a + 128) >> 8)).clamp(0, 255) as u8;
+                            frame[fidx + 2] = (db + (((cb - db) * a + 128) >> 8)).clamp(0, 255) as u8;
                         }
                     }
                 }
@@ -2635,6 +3004,7 @@ fn render_frame(
     bg_h: usize,
     base_bg_small: &[u8],
     shade_small: &[f32],
+    custom_bg_rgb: Option<&[u8]>,
     cover: Option<&CoverAssets>,
     static_overlay: Option<&StaticOverlay>,
     scale_factor: f32,
@@ -2647,12 +3017,18 @@ fn render_frame(
     resolved_align: &str,
     is_portrait: bool,
     portrait_top_clip: f32,
+    active_rgb: [u8; 3],
+    inactive_rgb: [u8; 3],
+    glow_rgb: [u8; 3],
+    effective_transparent: bool,
 ) -> Vec<u8> {
     let w = cfg.width as usize;
     let h = cfg.height as usize;
 
-    let mut canvas = if cfg.transparent_background {
+    let mut canvas = if effective_transparent {
         FrameCanvas::Rgba(vec![0u8; w * h * 4])
+    } else if let Some(bg_rgb) = custom_bg_rgb {
+        FrameCanvas::Rgb(bg_rgb.to_vec())
     } else {
         let mut rgb = vec![0u8; w * h * 3];
         render_tesify_background_into_rgb(
@@ -2844,11 +3220,12 @@ fn render_frame(
                 }
                 cx += scaled_f.h_advance(bold_font.glyph_id(ch));
             }
-            canvas.blit_white_alpha(
+            canvas.blit_colored_alpha(
                 w, h, &mask, mw, mh,
                 eff_lyrics_x + x_start - pad as f32, screen_y - pad as f32,
                 pad as f32 + rw * origin_ratio_x, pad as f32 + row.height * 0.5,
                 row_scale, row_opacity * viewport_fade,
+                if is_active { active_rgb } else { inactive_rgb },
             );
             continue;
         }
@@ -2861,6 +3238,7 @@ fn render_frame(
         let origin_y_in_mask = row.pad as f32 + row.height * 0.5;
         let dest_x = eff_lyrics_x + row.bbox_x as f32 - row.pad as f32;
         let dest_y = screen_y - row.pad as f32;
+        let glow_factor = (cfg.glow_intensity.clamp(0.0, 200.0)) / 100.0;
 
         // FAST PATH for ALL inactive rows (or line-mode active row):
         // Uses pre-baked 1-channel blur pyramid -> ZERO glyph rasterization, ZERO blur per frame!
@@ -2877,10 +3255,21 @@ fn render_frame(
                 eff0 + (eff1 - eff0) * p_op
             };
             let blur_idx = (row_blur.round() as usize).min(row.blur_masks.len() - 1);
-            canvas.blit_white_alpha(
+            if is_active && mode == "line" && glow_factor > 0.01 {
+                let gr = (7.0 * scale_factor * (0.75 + 0.25 * glow_factor)).round().max(2.0) as usize;
+                let gmask = blur_alpha_1ch(&row.blur_masks[0], row.mask_w, row.mask_h, gr);
+                canvas.blit_colored_alpha(
+                    w, h, &gmask, row.mask_w, row.mask_h,
+                    dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
+                    row_scale, (0.30 * glow_factor).min(0.95) * eff_opacity * viewport_fade,
+                    glow_rgb,
+                );
+            }
+            canvas.blit_colored_alpha(
                 w, h, &row.blur_masks[blur_idx], row.mask_w, row.mask_h,
                 dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
                 row_scale, eff_opacity * viewport_fade,
+                if is_active { active_rgb } else { inactive_rgb },
             );
             continue;
         }
@@ -2890,18 +3279,22 @@ fn render_frame(
         let roman_active_alpha = (op0 * 0.55 * 0.62) + (0.68 - op0 * 0.55 * 0.62) * p_op;
         let mw = row.mask_w;
         let mh = row.mask_h;
+        let split_colors = active_rgb != inactive_rgb;
         let mut mask = vec![0u8; mw * mh];
+        let mut unlit_mask = if split_colors { vec![0u8; mw * mh] } else { Vec::new() };
         let mut glow_mask = vec![0u8; mw * mh];
         let mut has_singing = false;
+        let mut has_unlit_split = false;
 
         for lt in &row.letters {
-            let (g_opt, cur_ascent, letter_alpha, lift_y, add_glow): (Option<&CachedGlyph>, f32, f32, f32, bool) = match lt.kind {
-                LetterKind::Roman => (
+            let (g_opt, cur_ascent, letter_alpha, lift_y, add_glow, lit_ratio): (Option<&CachedGlyph>, f32, f32, f32, bool, f32) = match lt.kind {
+                LetterKind::Roman | LetterKind::Translation => (
                     baked.roman_glyphs.get(&lt.ch),
                     baked.roman_ascent,
                     roman_active_alpha,
                     0.0,
                     false,
+                    1.0,
                 ),
                 LetterKind::Main | LetterKind::Bg => {
                     let is_bg = lt.kind == LetterKind::Bg;
@@ -2914,15 +3307,15 @@ fn render_frame(
                     let w_prog = ((time_s - lt.word_start_s) / word_span).clamp(0.0, 1.0);
                     let is_word_singing = time_s >= lt.word_start_s && time_s < lt.word_end_s;
 
-                    let (alpha, lift, glow) = if mode == "word" {
-                        let alpha = if time_s >= lt.word_start_s {
-                            let wp = CubicBezier::EASE_OUT
+                    let (alpha, lift, glow, l_ratio) = if mode == "word" {
+                        let wp = if time_s >= lt.word_start_s {
+                            CubicBezier::EASE_OUT
                                 .eval(((time_s - lt.word_start_s) / 0.14).clamp(0.0, 1.0))
-                                as f32;
-                            base_unsung + (lit_target - base_unsung) * wp
+                                as f32
                         } else {
-                            base_unsung
+                            0.0
                         };
+                        let alpha = base_unsung + (lit_target - base_unsung) * wp;
                         let lift = if is_word_singing {
                             let lp = CubicBezier::EASE_OUT
                                 .eval(((time_s - lt.word_start_s) / 0.30).clamp(0.0, 1.0))
@@ -2931,7 +3324,7 @@ fn render_frame(
                         } else {
                             0.0
                         };
-                        (alpha, lift, is_word_singing && alpha > 0.42)
+                        (alpha, lift, is_word_singing && alpha > 0.42, wp)
                     } else {
                         let count = lt.word_letter_count as f64;
                         let lit_pos = if time_s < lt.word_start_s {
@@ -2953,19 +3346,23 @@ fn render_frame(
                         } else {
                             (0.0, false)
                         };
-                        (alpha, lift, letter_singing && alpha > 0.42)
+                        (alpha, lift, letter_singing && alpha > 0.42, smooth)
                     };
-                    (g_opt, cur_ascent, alpha, lift, glow)
+                    (g_opt, cur_ascent, alpha, lift, glow, l_ratio)
                 }
             };
 
             let Some(g) = g_opt else { continue };
-            let la256 = (letter_alpha * 256.0).round() as u32;
             let gx0 = row.pad + (lt.x.round() as i32 - row.bbox_x) + g.min_x;
             let gy0 = row.pad + (lt.y + cur_ascent + lift_y).round() as i32 + g.min_y;
-            if add_glow {
+            if add_glow && glow_factor > 0.01 {
                 has_singing = true;
             }
+            let use_unlit_buf = split_colors && lit_ratio < 0.5;
+            if use_unlit_buf {
+                has_unlit_split = true;
+            }
+            let la256 = (letter_alpha * 256.0).round() as u32;
 
             for gy in 0..g.height {
                 let ly = gy0 + gy as i32;
@@ -2979,9 +3376,14 @@ fn render_frame(
                     if lx < 0 || lx >= mw as i32 { continue; }
                     let s = (ga * la256) >> 8;
                     let idx = m_row + lx as usize;
-                    let d = mask[idx] as u32;
-                    mask[idx] = (s + ((d * (255 - s) + 128) >> 8)).min(255) as u8;
-                    if add_glow {
+                    if use_unlit_buf {
+                        let d = unlit_mask[idx] as u32;
+                        unlit_mask[idx] = (s + ((d * (255 - s) + 128) >> 8)).min(255) as u8;
+                    } else {
+                        let d = mask[idx] as u32;
+                        mask[idx] = (s + ((d * (255 - s) + 128) >> 8)).min(255) as u8;
+                    }
+                    if add_glow && glow_factor > 0.01 {
                         let gd = glow_mask[idx] as u32;
                         glow_mask[idx] = (s + ((gd * (255 - s) + 128) >> 8)).min(255) as u8;
                     }
@@ -2989,28 +3391,46 @@ fn render_frame(
             }
         }
 
-        if has_singing {
-            let gr = (7.0 * scale_factor).round().max(2.0) as usize;
+        if has_singing && glow_factor > 0.01 {
+            let gr = (7.0 * scale_factor * (0.75 + 0.25 * glow_factor)).round().max(2.0) as usize;
             let blurred_glow = blur_alpha_1ch(&glow_mask, mw, mh, gr);
-            canvas.blit_white_alpha(
+            canvas.blit_colored_alpha(
                 w, h, &blurred_glow, mw, mh,
                 dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
-                row_scale, 0.34 * viewport_fade,
+                row_scale, (0.34 * glow_factor).min(0.98) * viewport_fade,
+                glow_rgb,
             );
+        }
+
+        if has_unlit_split {
+            if row_blur >= 0.6 {
+                let blurred_u = blur_alpha_1ch(&unlit_mask, mw, mh, row_blur.round() as usize);
+                canvas.blit_colored_alpha(
+                    w, h, &blurred_u, mw, mh,
+                    dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
+                    row_scale, viewport_fade, inactive_rgb,
+                );
+            } else {
+                canvas.blit_colored_alpha(
+                    w, h, &unlit_mask, mw, mh,
+                    dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
+                    row_scale, viewport_fade, inactive_rgb,
+                );
+            }
         }
 
         if row_blur >= 0.6 {
             let blurred = blur_alpha_1ch(&mask, mw, mh, row_blur.round() as usize);
-            canvas.blit_white_alpha(
+            canvas.blit_colored_alpha(
                 w, h, &blurred, mw, mh,
                 dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
-                row_scale, viewport_fade,
+                row_scale, viewport_fade, active_rgb,
             );
         } else {
-            canvas.blit_white_alpha(
+            canvas.blit_colored_alpha(
                 w, h, &mask, mw, mh,
                 dest_x, dest_y, origin_x_in_mask, origin_y_in_mask,
-                row_scale, viewport_fade,
+                row_scale, viewport_fade, active_rgb,
             );
         }
     }
@@ -3097,6 +3517,7 @@ where
         config.split_bg_vocals,
         config.duet_alignment,
         config.show_romanization,
+        config.show_translation,
         config.intro_outro_split && has_meta,
     );
     let first_lyric_t = cues
@@ -3122,6 +3543,7 @@ where
         config.bg_vocal_scale,
         config.bg_vocal_gap_px,
         config.roman_gap_px,
+        config.translation_gap_px,
         lyrics_w,
         resolved_align,
         pad_v,
@@ -3204,14 +3626,58 @@ where
         }
     }
 
-    // Quarter-res background grids (skip entirely when exporting transparent background!)
+    let active_rgb = parse_hex_rgb(&config.text_color, [255, 255, 255]);
+    let inactive_rgb = parse_hex_rgb(&config.inactive_text_color, [255, 255, 255]);
+    let glow_rgb = parse_hex_rgb(&config.glow_color, [255, 255, 255]);
+    let effective_transparent = config.transparent_background || config.bg_type == "transparent";
+
+    // Quarter-res background grids (only needed for default orbits mode!)
     let bg_w = (w / 4).max(160);
     let bg_h = (h / 4).max(90);
-    let (base_bg_small, shade_small) = if config.transparent_background {
-        (Vec::new(), Vec::new())
-    } else {
+    let needs_orbits_bg = !effective_transparent && config.bg_type == "orbits";
+    let (base_bg_small, shade_small) = if needs_orbits_bg {
         (build_tesify_base_bg_rgb(bg_w, bg_h), build_tesify_shade_alpha(bg_w, bg_h))
+    } else {
+        (Vec::new(), Vec::new())
     };
+
+    // Pre-bake static custom backgrounds (solid / gradient / image) or open video bg reader
+    let mut static_custom_bg: Option<Vec<u8>> = None;
+    let mut video_bg_reader: Option<VideoBgReader> = None;
+    if !effective_transparent {
+        match config.bg_type.as_str() {
+            "solid" => {
+                let c = parse_hex_rgb(&config.bg_solid_color, [18, 18, 18]);
+                static_custom_bg = Some(build_solid_bg_rgb(w, h, c));
+            }
+            "gradient" => {
+                let c0 = parse_hex_rgb(&config.bg_gradient_start, [30, 41, 59]);
+                let c1 = parse_hex_rgb(&config.bg_gradient_end, [15, 23, 42]);
+                static_custom_bg = Some(build_gradient_bg_rgb(w, h, c0, c1, config.bg_gradient_angle));
+            }
+            "image" => {
+                if let Some(p) = config.bg_media_path.as_deref() {
+                    static_custom_bg = load_custom_bg_image_rgb(
+                        p, w, h, config.bg_blur_px, config.bg_dim_opacity, scale_factor,
+                    );
+                }
+                if static_custom_bg.is_none() {
+                    static_custom_bg = Some(build_solid_bg_rgb(w, h, parse_hex_rgb(&config.bg_solid_color, [18, 18, 18])));
+                }
+            }
+            "video" => {
+                if let Some(p) = config.bg_media_path.as_deref() {
+                    video_bg_reader = VideoBgReader::open(
+                        p, w, h, config.fps.clamp(24, 120), config.bg_blur_px, config.bg_dim_opacity, scale_factor,
+                    );
+                }
+                if video_bg_reader.is_none() {
+                    static_custom_bg = Some(build_solid_bg_rgb(w, h, parse_hex_rgb(&config.bg_solid_color, [18, 18, 18])));
+                }
+            }
+            _ => {}
+        }
+    }
 
     let last_end_sec = if config.intro_outro_split && has_meta {
         (last_lyric_end_t + 2.8).max(cues.last().map(|c| c.end_s + 2.5).unwrap_or(30.0))
@@ -3232,7 +3698,7 @@ where
     }
 
     let is_webm = output_path.to_lowercase().ends_with(".webm");
-    let raw_pix_fmt = if config.transparent_background { "rgba" } else { "rgb24" };
+    let raw_pix_fmt = if effective_transparent { "rgba" } else { "rgb24" };
 
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args([
@@ -3267,7 +3733,7 @@ where
         ffmpeg.args(["-map", "0:v:0"]);
     }
 
-    if config.transparent_background {
+    if effective_transparent {
         if is_webm {
             ffmpeg.args([
                 "-c:v", "libvpx-vp9",
@@ -3332,7 +3798,7 @@ where
     }
 
     if use_audio {
-        if config.transparent_background && is_webm {
+        if effective_transparent && is_webm {
             ffmpeg.args(["-c:a", "libopus", "-b:a", "192k", "-shortest"]);
         } else {
             ffmpeg.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
@@ -3377,7 +3843,7 @@ where
     });
 
     let started = Instant::now();
-    let bpp = if config.transparent_background { 4 } else { 3 };
+    let bpp = if effective_transparent { 4 } else { 3 };
     let frame_bytes = (w * h * bpp).max(1);
     let batch_size: u32 = ((128 * 1024 * 1024) / frame_bytes).clamp(4, 32) as u32;
     let mut rendered: u32 = 0;
@@ -3402,10 +3868,22 @@ where
         }
 
         let end_batch = (rendered + batch_size).min(total_frames);
-        let frames: Vec<Vec<u8>> = (rendered..end_batch)
+        let batch_len = (end_batch - rendered) as usize;
+        let video_batch: Vec<Option<Vec<u8>>> = if let Some(reader) = video_bg_reader.as_mut() {
+            (0..batch_len).map(|_| reader.read_frame()).collect()
+        } else {
+            Vec::new()
+        };
+
+        let frames: Vec<Vec<u8>> = (0..batch_len)
             .into_par_iter()
-            .map(|f| {
+            .map(|idx| {
+                let f = rendered + idx as u32;
                 let t_s = start_sec + (f as f64) / (fps as f64);
+                let frame_bg: Option<&[u8]> = video_batch
+                    .get(idx)
+                    .and_then(|o| o.as_deref())
+                    .or(static_custom_bg.as_deref());
                 render_frame(
                     t_s,
                     last_end_sec,
@@ -3423,6 +3901,7 @@ where
                     bg_h,
                     &base_bg_small,
                     &shade_small,
+                    frame_bg,
                     cover.as_ref(),
                     static_overlay.as_ref(),
                     scale_factor,
@@ -3435,6 +3914,10 @@ where
                     resolved_align,
                     is_portrait,
                     portrait_top_clip,
+                    active_rgb,
+                    inactive_rgb,
+                    glow_rgb,
+                    effective_transparent,
                 )
             })
             .collect();
@@ -3523,6 +4006,7 @@ mod tests {
                 background: None,
                 alignment: None,
                 romanization: None,
+                translation: None,
             },
             LyricLine {
                 time_ms: 5000,
@@ -3532,6 +4016,7 @@ mod tests {
                 background: None,
                 alignment: Some("end".to_string()),
                 romanization: None,
+                translation: None,
             },
             // Separate all-parenthesized line overlapping line 2 (5000..8000)
             LyricLine {
@@ -3542,14 +4027,15 @@ mod tests {
                 background: None,
                 alignment: None,
                 romanization: None,
+                translation: None,
             },
         ];
 
-        let cues = build_lyric_cues(&lines, 0.0, true, true, true, false);
+        let cues = build_lyric_cues(&lines, 0.0, true, true, true, false, false);
         assert_eq!(cues.len(), 2, "Overlapping parenthesized line should merge into previous cue");
 
         match &cues[0].kind {
-            CueKind::Lyrics { words, bg_words, romanization, is_duet_right } => {
+            CueKind::Lyrics { words, bg_words, romanization, is_duet_right, .. } => {
                 let m: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
                 let b: Vec<&str> = bg_words.iter().map(|w| w.text.as_str()).collect();
                 assert_eq!(m, vec!["Я", "иду", "домой"]);
@@ -3603,6 +4089,7 @@ mod tests {
                 background: None,
                 alignment: Some("start".into()),
                 romanization: None,
+                translation: None,
             },
             LyricLine {
                 time_ms: 1500,
@@ -3612,6 +4099,7 @@ mod tests {
                 background: None,
                 alignment: Some("end".into()),
                 romanization: None,
+                translation: None,
             },
         ];
         let cfg = AnimationConfig {
@@ -3641,7 +4129,23 @@ mod tests {
             split_bg_vocals: true,
             duet_alignment: true,
             show_romanization: true,
+            show_translation: false,
+            translation_lang: "ru".into(),
+            translation_gap_px: 1.0,
             transparent_background: true,
+            text_color: "#ffffff".into(),
+            inactive_text_color: "#ffffff".into(),
+            glow_color: "#ffffff".into(),
+            glow_intensity: 100.0,
+            bg_type: "transparent".into(),
+            bg_solid_color: "#121212".into(),
+            bg_gradient_start: "#1e293b".into(),
+            bg_gradient_end: "#0f172a".into(),
+            bg_gradient_angle: 135.0,
+            bg_media_path: None,
+            bg_media_url: None,
+            bg_blur_px: 0.0,
+            bg_dim_opacity: 0.35,
             intro_outro_split: true,
             row_transition_ms: 640.0,
             row_stagger_ms: 45.0,
