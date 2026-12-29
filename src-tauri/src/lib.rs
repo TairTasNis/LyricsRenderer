@@ -223,6 +223,22 @@ async fn render_lyrics_video(
         }
     }
 
+    if ytmusic::find_existing_tool_bin("ffmpeg").is_none() {
+        let _ = app.emit(
+            "render-progress",
+            renderer::RenderProgressEvent {
+                frame: 0,
+                total_frames: 1,
+                percent: 0.0,
+                fps: 0.0,
+                status: "rendering".to_string(),
+                output_path: output_path.clone(),
+                message: Some("Первичная загрузка встроенного FFmpeg...".to_string()),
+            },
+        );
+        let _ = ytmusic::ensure_ffmpeg_bin().await;
+    }
+
     let cancel_flag = state.cancel_render.clone();
     tokio::task::spawn_blocking(move || {
         render_video_blocking(
@@ -405,6 +421,14 @@ pub fn run() {
             app.manage(AppState {
                 media_server,
                 cancel_render: Arc::new(AtomicBool::new(false)),
+            });
+            tauri::async_runtime::spawn(async {
+                if ytmusic::find_existing_tool_bin("yt-dlp").is_none() {
+                    let _ = ytmusic::ensure_ytdlp_bin().await;
+                }
+                if ytmusic::find_existing_tool_bin("ffmpeg").is_none() {
+                    let _ = ytmusic::ensure_ffmpeg_bin().await;
+                }
             });
             Ok(())
         })

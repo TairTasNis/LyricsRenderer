@@ -33,7 +33,8 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "tools/yt-dlp.exe"
+      "tools/yt-dlp.exe",
+      "tools/ffmpeg.exe"
     ]
   }
 }

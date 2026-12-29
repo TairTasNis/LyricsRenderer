@@ -19,8 +19,7 @@ Minimalist desktop lyrics search & 1:1 Rust video renderer built with **Rust + T
 
 ## Requirements
 
-- `yt-dlp` is **bundled** inside `src-tauri/tools/yt-dlp.exe` and included automatically in builds/installers (with automatic download fallback if missing)
-- `ffmpeg` / `ffprobe` in `PATH` (for MP4/MOV video rendering)
+- `yt-dlp` and `ffmpeg` are **bundled** inside `src-tauri/tools/` (`yt-dlp.exe` + `ffmpeg.exe`) and included automatically in builds/installers (with automatic one-time download fallback if missing in portable/launcher installs)
 
 ## Development & Build
 

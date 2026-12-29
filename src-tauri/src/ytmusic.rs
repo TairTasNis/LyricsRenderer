@@ -86,6 +86,9 @@ pub fn resolve_tool_bin(name: &str) -> PathBuf {
 }
 
 static YTDLP_BOOTSTRAP_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
+static FFMPEG_BOOTSTRAP_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
+static FFMPEG_DURATION_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"Duration:\s*(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?").unwrap());
 
 async fn download_ytdlp_fallback() -> Option<PathBuf> {
     let _guard = YTDLP_BOOTSTRAP_LOCK.lock().await;
@@ -155,6 +158,99 @@ pub async fn ensure_ytdlp_bin() -> PathBuf {
         return downloaded;
     }
     PathBuf::from("yt-dlp")
+}
+
+async fn download_ffmpeg_fallback() -> Option<PathBuf> {
+    let _guard = FFMPEG_BOOTSTRAP_LOCK.lock().await;
+    if let Some(existing) = find_existing_tool_bin("ffmpeg") {
+        return Some(existing);
+    }
+
+    let tools_dir = app_tools_dir();
+    if tokio::fs::create_dir_all(&tools_dir).await.is_err() {
+        return None;
+    }
+
+    let exe_name = tool_exe_name("ffmpeg");
+    let target = tools_dir.join(&exe_name);
+    let tmp = tools_dir.join(format!("{exe_name}.part"));
+
+    let url = if cfg!(target_os = "windows") {
+        "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz"
+        } else {
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-x64.gz"
+        }
+    } else {
+        "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz"
+    };
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(240))
+        .user_agent("LyricsViewer/2.0")
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let gz_bytes = resp.bytes().await.ok()?;
+    if gz_bytes.len() < 5_000_000 {
+        return None;
+    }
+
+    let tmp_clone = tmp.clone();
+    let ok = tokio::task::spawn_blocking(move || -> bool {
+        use std::io::Read;
+        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut raw = Vec::with_capacity(85 * 1024 * 1024);
+        if decoder.read_to_end(&mut raw).is_err() {
+            return false;
+        }
+        if raw.len() < 10_000_000 {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        if !raw.starts_with(b"MZ") {
+            return false;
+        }
+        if std::fs::write(&tmp_clone, &raw).is_err() {
+            let _ = std::fs::remove_file(&tmp_clone);
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_clone, std::fs::Permissions::from_mode(0o755));
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+
+    if !ok {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+
+    if tokio::fs::rename(&tmp, &target).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return None;
+    }
+
+    Some(target)
+}
+
+pub async fn ensure_ffmpeg_bin() -> PathBuf {
+    if let Some(existing) = find_existing_tool_bin("ffmpeg") {
+        return existing;
+    }
+    if let Some(downloaded) = download_ffmpeg_fallback().await {
+        return downloaded;
+    }
+    PathBuf::from("ffmpeg")
 }
 
 fn new_bg_cmd_from_path(bin: PathBuf) -> Command {
@@ -793,23 +889,50 @@ fn pick_best_candidate(candidates: &[Candidate], target_duration_sec: Option<i64
 }
 
 pub async fn probe_audio_duration(path: &Path) -> Option<f64> {
-    let mut cmd = new_bg_cmd("ffprobe");
-    cmd.args([
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-    ]);
+    if let Some(ffprobe_bin) = find_existing_tool_bin("ffprobe") {
+        let mut cmd = new_bg_cmd_from_path(ffprobe_bin);
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ]);
+        cmd.arg(path);
+
+        if let Ok(output) = run_cmd_output_timeout(cmd, 10).await {
+            if output.status.success() {
+                let s = String::from_utf8_lossy(&output.stdout);
+                if let Some(d) = s.trim().parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0) {
+                    return Some(d);
+                }
+            }
+        }
+    }
+
+    // Fallback: parse `Duration: HH:MM:SS.xx` from bundled `ffmpeg -i` (no ffprobe binary required)
+    let ffmpeg_bin = find_existing_tool_bin("ffmpeg")?;
+    let mut cmd = new_bg_cmd_from_path(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-i"]);
     cmd.arg(path);
 
     let output = run_cmd_output_timeout(cmd, 10).await.ok()?;
-    if !output.status.success() {
-        return None;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let caps = FFMPEG_DURATION_RE.captures(&stderr)?;
+    let h: f64 = caps[1].parse().ok()?;
+    let m: f64 = caps[2].parse().ok()?;
+    let s: f64 = caps[3].parse().ok()?;
+    let frac: f64 = caps
+        .get(4)
+        .and_then(|m| format!("0.{}", m.as_str()).parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let total = h * 3600.0 + m * 60.0 + s + frac;
+    if total.is_finite() && total > 0.0 {
+        Some(total)
+    } else {
+        None
     }
-    let s = String::from_utf8_lossy(&output.stdout);
-    s.trim().parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0)
 }
 
 fn cache_dir() -> PathBuf {
@@ -1244,7 +1367,8 @@ pub async fn load_youtube_music_audio_with_hints(
         // yt-dlp 2026+ uses visionos/default clients natively and handles CDN retries cleanly).
         let watch_url = format!("https://www.youtube.com/watch?v={}", vid_for_dl);
         let template = dir_for_dl.join(format!("{}.%(ext)s", vid_for_dl));
-        let has_ffmpeg = find_existing_tool_bin("ffmpeg").is_some();
+        let ffmpeg_bin = find_existing_tool_bin("ffmpeg");
+        let has_ffmpeg = ffmpeg_bin.is_some();
 
         let mut strategies: Vec<&[&str]> = vec![
             &["--js-runtimes", "node", "--remote-components", "ejs:github", "-f", "140/bestaudio[ext=m4a]", "--retries", "3", "-N", "4"],
@@ -1262,6 +1386,9 @@ pub async fn load_youtube_music_audio_with_hints(
         for extra_args in strategies {
             let mut cmd = new_ytdlp_cmd().await;
             cmd.args(extra_args);
+            if let Some(ref ff) = ffmpeg_bin {
+                cmd.arg("--ffmpeg-location").arg(ff);
+            }
             cmd.args(["--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-warnings", "--no-update", "--socket-timeout", "12"]);
             cmd.arg("--cache-dir").arg(&ytdlp_cache);
             cmd.arg("-o").arg(&template);
@@ -1359,6 +1486,16 @@ mod tests {
         assert!(
             found.to_string_lossy().to_ascii_lowercase().contains("tools"),
             "Expected bundled tools/yt-dlp, got {found:?}"
+        );
+    }
+
+    #[test]
+    fn resolves_bundled_ffmpeg() {
+        let found = find_existing_tool_bin("ffmpeg").expect("Bundled ffmpeg binary should be found");
+        assert!(found.is_file(), "Expected file at {found:?}");
+        assert!(
+            found.to_string_lossy().to_ascii_lowercase().contains("tools"),
+            "Expected bundled tools/ffmpeg, got {found:?}"
         );
     }
 

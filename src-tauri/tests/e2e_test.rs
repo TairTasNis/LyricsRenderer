@@ -121,22 +121,14 @@ async fn test_full_rust_pipeline() {
     println!("Output MP4 size: {} bytes", meta.len());
     assert!(meta.len() > 20_000);
 
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_type,codec_name",
-            "-of",
-            "csv=p=0",
-            &rendered,
-        ])
+    let probe = Command::new(lyrics_viewer_lib::ytmusic::resolve_tool_bin("ffmpeg"))
+        .args(["-hide_banner", "-i", &rendered])
         .output()
-        .expect("ffprobe failed");
-    let streams = String::from_utf8_lossy(&probe.stdout);
-    println!("Rendered MP4 streams:\n{}", streams);
-    assert!(streams.contains("video"));
-    assert!(streams.contains("audio"));
+        .expect("ffmpeg probe failed");
+    let streams = String::from_utf8_lossy(&probe.stderr);
+    println!("Rendered MP4 probe:\n{}", streams);
+    assert!(streams.contains("Video:"));
+    assert!(streams.contains("Audio:"));
 
     let _ = std::fs::remove_file(&rendered);
 }

@@ -187,7 +187,7 @@ fn detect_video_encoder() -> VideoEncoder {
             ("h264_amf", VideoEncoder::Amf),
             ("h264_qsv", VideoEncoder::Qsv),
         ] {
-            let mut cmd = Command::new("ffmpeg");
+            let mut cmd = Command::new(crate::ytmusic::resolve_tool_bin("ffmpeg"));
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
@@ -1595,7 +1595,7 @@ impl VideoBgReader {
             let sigma = (blur_px * scale_factor * 0.55).clamp(0.5, 40.0);
             vf.push_str(&format!(",gblur=sigma={sigma:.2}"));
         }
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(crate::ytmusic::resolve_tool_bin("ffmpeg"));
         cmd.args([
             "-v",
             "error",
@@ -3701,7 +3701,7 @@ where
     let is_webm = output_path.to_lowercase().ends_with(".webm");
     let raw_pix_fmt = if effective_transparent { "rgba" } else { "rgb24" };
 
-    let mut ffmpeg = Command::new("ffmpeg");
+    let mut ffmpeg = Command::new(crate::ytmusic::resolve_tool_bin("ffmpeg"));
     ffmpeg.args([
         "-y",
         "-f",
@@ -3819,7 +3819,7 @@ where
 
     let mut child = ffmpeg
         .spawn()
-        .map_err(|e| format!("Не удалось запустить ffmpeg (проверьте PATH): {e}"))?;
+        .map_err(|e| format!("Не удалось запустить ffmpeg: {e}"))?;
 
     let stdin = child
         .stdin
