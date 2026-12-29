@@ -330,20 +330,27 @@ async fn resolve_youtube_ytdlp(video_id: &str, is_music: bool) -> Result<Resolve
     };
 
     let mut cmd = Command::new("yt-dlp");
+    cmd.stdin(std::process::Stdio::null());
+    cmd.kill_on_drop(true);
+    cmd.env("PYTHONUTF8", "1");
     cmd.args([
+        "--ignore-config",
+        "--no-plugin-dirs",
         "--dump-single-json",
         "--skip-download",
         "--no-playlist",
         "--no-warnings",
         "--no-update",
+        "--socket-timeout",
+        "12",
         &url,
     ]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd
-        .output()
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
         .await
+        .map_err(|_| "Таймаут yt-dlp при разборе ссылки".to_string())?
         .map_err(|e| format!("Не удалось запустить yt-dlp: {e}"))?;
     if !out.status.success() {
         return Err("Не удалось получить данные трека из YouTube".to_string());

@@ -202,6 +202,7 @@ fn detect_video_encoder() -> VideoEncoder {
                 "null",
                 "-",
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
             #[cfg(target_os = "windows")]

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +17,45 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn resolve_tool_bin(name: &str) -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("tools").join(&exe_name);
+            if bundled.is_file() {
+                return bundled;
+            }
+            let sibling = dir.join(&exe_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn new_bg_cmd(tool: &str) -> Command {
+    let mut cmd = Command::new(resolve_tool_bin(tool));
+    cmd.stdin(Stdio::null());
+    cmd.kill_on_drop(true);
+    cmd.env("PYTHONUTF8", "1");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+async fn run_cmd_output_timeout(mut cmd: Command, timeout_sec: u64) -> Result<std::process::Output, String> {
+    match tokio::time::timeout(Duration::from_secs(timeout_sec), cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(format!("Не удалось запустить процесс: {e}")),
+        Err(_) => Err(format!("Превышено время ожидания ({timeout_sec}с)")),
+    }
+}
 
 static YTM_CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
@@ -422,22 +462,24 @@ async fn search_ytm_innertube(query: &str) -> Vec<Candidate> {
 }
 
 async fn search_ytdlp_fallback(query: &str) -> Vec<Candidate> {
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = new_bg_cmd("yt-dlp");
     cmd.args([
+        "--ignore-config",
+        "--no-plugin-dirs",
         "--dump-json",
         "--flat-playlist",
         "--no-playlist",
         "--skip-download",
         "--no-warnings",
         "--no-update",
+        "--socket-timeout",
+        "10",
         "--default-search",
         "ytsearch6",
         query,
     ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let Ok(output) = cmd.output().await else {
+    let Ok(output) = run_cmd_output_timeout(cmd, 18).await else {
         return Vec::new();
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -625,7 +667,7 @@ fn pick_best_candidate(candidates: &[Candidate], target_duration_sec: Option<i64
 }
 
 pub async fn probe_audio_duration(path: &Path) -> Option<f64> {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = new_bg_cmd("ffprobe");
     cmd.args([
         "-v",
         "error",
@@ -635,10 +677,8 @@ pub async fn probe_audio_duration(path: &Path) -> Option<f64> {
         "default=noprint_wrappers=1:nokey=1",
     ]);
     cmd.arg(path);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd.output().await.ok()?;
+    let output = run_cmd_output_timeout(cmd, 10).await.ok()?;
     if !output.status.success() {
         return None;
     }
@@ -731,17 +771,16 @@ fn ytdlp_cache_dir() -> PathBuf {
     base.join("LyricsViewer").join("ytdlp_cache")
 }
 
-/// Fast direct M4A stream resolver via `yt-dlp --dump-single-json --skip-download`:
-/// - Uses persistent `--cache-dir` + `--remote-components ejs:github` so YouTube player JS and EJS solver
-///   are cached locally on disk and `n`-challenge ALWAYS succeeds on every track (including tracks with ads!)
-/// - Skips config, plugins, HLS/DASH manifests, and translated subs
-/// - Returns direct `itag=140` M4A URL + exact `http_headers` + `filesize` + `duration` + `available_at`
+/// Fast direct M4A stream resolver via `yt-dlp --print`:
+/// - Uses `Stdio::null()` stdin + `kill_on_drop(true)` + strict 24s timeout so it NEVER hangs under launchers
+/// - Prints only ~1.4 KB instead of ~200 KB full JSON
+/// - Uses persistent `--cache-dir` + `--remote-components ejs:github` so YouTube `n`-challenge always succeeds
 async fn resolve_direct_m4a_via_ytdlp(video_id: &str, client: Option<&str>) -> Option<ResolvedStream> {
     let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
     let ytdlp_cache = ytdlp_cache_dir();
     let _ = tokio::fs::create_dir_all(&ytdlp_cache).await;
 
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = new_bg_cmd("yt-dlp");
     cmd.args([
         "--ignore-config",
         "--no-plugin-dirs",
@@ -758,7 +797,8 @@ async fn resolve_direct_m4a_via_ytdlp(video_id: &str, client: Option<&str>) -> O
         "node",
         "--remote-components",
         "ejs:github",
-        "--dump-single-json",
+        "--print",
+        "%(duration)s|%(filesize,filesize_approx)s|%(available_at)s|%(http_headers)j|%(url)s",
         "--skip-download",
         "-f",
         "140/bestaudio[ext=m4a][protocol=https]",
@@ -776,38 +816,42 @@ async fn resolve_direct_m4a_via_ytdlp(video_id: &str, client: Option<&str>) -> O
         ]);
     }
     cmd.arg(&watch_url);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd.output().await.ok()?;
+    let output = run_cmd_output_timeout(cmd, 24).await.ok()?;
     if !output.status.success() {
         return None;
     }
-    let info: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let url = info.get("url")?.as_str()?.to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().find(|l| l.contains("https://"))?.trim();
+    let mut parts = line.splitn(5, '|');
+    let duration_sec = parts
+        .next()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|&d| d > 0.0);
+    let content_len = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    let available_at = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+    let headers_json = parts.next().unwrap_or("{}");
+    let url = parts.next()?.trim().to_string();
     if !url.starts_with("https://") {
         return None;
     }
+
     let mut headers = Vec::new();
-    if let Some(map) = info.get("http_headers").and_then(|v| v.as_object()) {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(headers_json) {
         for (k, v) in map {
             if let Some(vs) = v.as_str() {
                 if matches!(
                     k.to_ascii_lowercase().as_str(),
                     "user-agent" | "referer" | "origin" | "accept" | "accept-language"
                 ) {
-                    headers.push((k.clone(), vs.to_string()));
+                    headers.push((k, vs.to_string()));
                 }
             }
         }
     }
-    let content_len = info
-        .get("filesize")
-        .or_else(|| info.get("filesize_approx"))
-        .and_then(|v| v.as_u64())
-        .filter(|&n| n > 0);
-    let duration_sec = info.get("duration").and_then(|v| v.as_f64()).filter(|&d| d > 0.0);
-    let available_at = info.get("available_at").and_then(|v| v.as_u64());
 
     Some(ResolvedStream {
         url,
@@ -822,16 +866,14 @@ async fn resolve_direct_m4a_via_ytdlp(video_id: &str, client: Option<&str>) -> O
 /// so WebView2 `<audio>` plays and seeks cleanly with zero re-encoding.
 async fn finalize_m4a_file(raw_tmp: &Path, target_m4a: &Path) -> Result<(), String> {
     let fixed_tmp = target_m4a.with_extension("fixed.m4a");
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = new_bg_cmd("ffmpeg");
     cmd.args(["-y", "-v", "error", "-i"]);
     cmd.arg(raw_tmp);
     cmd.args(["-c", "copy", "-movflags", "+faststart"]);
     cmd.arg(&fixed_tmp);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
 
-    if let Ok(status) = cmd.status().await {
-        if status.success() && fixed_tmp.exists() {
+    if let Ok(out) = run_cmd_output_timeout(cmd, 15).await {
+        if out.status.success() && fixed_tmp.exists() {
             let _ = tokio::fs::remove_file(raw_tmp).await;
             tokio::fs::rename(&fixed_tmp, target_m4a)
                 .await
@@ -1066,17 +1108,18 @@ pub async fn load_youtube_music_audio_with_hints(
             &["--js-runtimes", "node", "--extractor-args", "youtube:player_client=ios", "-f", "140/bestaudio[ext=m4a]/bestaudio/best", "--extract-audio", "--audio-format", "m4a", "--audio-quality", "0"],
         ];
 
+        let ytdlp_cache = ytdlp_cache_dir();
+        let _ = tokio::fs::create_dir_all(&ytdlp_cache).await;
         let mut last_err = String::new();
         for extra_args in strategies {
-            let mut cmd = Command::new("yt-dlp");
+            let mut cmd = new_bg_cmd("yt-dlp");
             cmd.args(*extra_args);
-            cmd.args(["--no-playlist", "--no-warnings", "--no-update", "-o"]);
-            cmd.arg(&template);
+            cmd.args(["--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-warnings", "--no-update", "--socket-timeout", "12"]);
+            cmd.arg("--cache-dir").arg(&ytdlp_cache);
+            cmd.arg("-o").arg(&template);
             cmd.arg(&watch_url);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
 
-            match cmd.output().await {
+            match run_cmd_output_timeout(cmd, 40).await {
                 Ok(output) if output.status.success() && target_m4a.exists() => {
                     last_err.clear();
                     break;
@@ -1090,9 +1133,7 @@ pub async fn load_youtube_music_audio_with_hints(
                         .to_string();
                 }
                 Err(e) => {
-                    return Err(format!(
-                        "Не удалось запустить yt-dlp (проверьте PATH): {e}"
-                    ));
+                    last_err = e;
                 }
             }
         }
@@ -1165,8 +1206,8 @@ mod tests {
     #[ignore]
     async fn bench_direct_ytm_download() {
         for (label, vid) in [
+            ("Grimes - Kill V. Maim", "Xi-V06al_h4"),
             ("zhanulka - ток (with 5s ad)", "in8yMqycOqI"),
-            ("The Weeknd - Blinding Lights", "fHI8X4OXluQ"),
         ] {
             let tmp_m4a = std::env::temp_dir().join(format!("lyrics_bench_{vid}.m4a"));
             let _ = std::fs::remove_file(&tmp_m4a);
