@@ -230,6 +230,7 @@ fn cancel_render(state: State<'_, AppState>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(all(windows, ilve_locked))]
     ilve::authorize("lyrics");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
