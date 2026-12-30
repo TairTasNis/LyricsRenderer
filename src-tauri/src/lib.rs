@@ -1,4 +1,3 @@
-mod ilve;
 pub mod fonts;
 pub mod link_resolver;
 pub mod lyrics;
@@ -410,8 +409,6 @@ async fn open_live_lyrics_window(app: AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(all(windows, ilve_locked))]
-    ilve::authorize("lyrics");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -433,8 +430,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            ilve::ilve_update,
-            ilve::ilve_show,
             search_lyrics,
             resolve_track_link,
             search_yt_tracks,
